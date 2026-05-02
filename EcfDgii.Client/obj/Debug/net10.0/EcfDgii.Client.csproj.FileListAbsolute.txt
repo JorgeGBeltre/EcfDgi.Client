@@ -1,0 +1,12 @@
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\obj\Debug\net10.0\EcfDgii.Client.csproj.AssemblyReference.cache
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\obj\Debug\net10.0\EcfDgii.Client.GeneratedMSBuildEditorConfig.editorconfig
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\obj\Debug\net10.0\EcfDgii.Client.AssemblyInfoInputs.cache
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\obj\Debug\net10.0\EcfDgii.Client.AssemblyInfo.cs
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\obj\Debug\net10.0\EcfDgii.Client.csproj.CoreCompileInputs.cache
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\bin\Debug\net10.0\EcfDgii.Client.deps.json
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\bin\Debug\net10.0\EcfDgii.Client.dll
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\bin\Debug\net10.0\EcfDgii.Client.pdb
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\obj\Debug\net10.0\EcfDgii.Client.dll
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\obj\Debug\net10.0\refint\EcfDgii.Client.dll
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\obj\Debug\net10.0\EcfDgii.Client.pdb
+C:\REDACTED_DEV_USER Beltre\Desktop\EcfDgi.Client\EcfDgii.Client\obj\Debug\net10.0\ref\EcfDgii.Client.dll
