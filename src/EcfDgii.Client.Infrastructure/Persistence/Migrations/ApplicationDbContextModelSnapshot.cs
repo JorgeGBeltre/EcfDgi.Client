@@ -155,6 +155,10 @@ namespace EcfDgii.Client.Infrastructure.Persistence.Migrations
                         .HasColumnType("numeric(18,2)")
                         .HasColumnName("itbis_amount");
 
+                    b.Property<DateTime?>("LastStatusCheckAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_status_check_at");
+
                     b.Property<string>("Ncf")
                         .HasMaxLength(20)
                         .HasColumnType("character varying(20)")
@@ -180,6 +184,10 @@ namespace EcfDgii.Client.Infrastructure.Persistence.Migrations
                         .HasColumnType("character varying(100)")
                         .HasColumnName("security_code");
 
+                    b.Property<DateTime?>("SentToDgiiAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("sent_to_dgii_at");
+
                     b.Property<string>("SignedXmlContent")
                         .HasColumnType("text")
                         .HasColumnName("signed_xml_content");
@@ -195,6 +203,12 @@ namespace EcfDgii.Client.Infrastructure.Persistence.Migrations
                         .HasMaxLength(50)
                         .HasColumnType("character varying(50)")
                         .HasColumnName("state");
+
+                    b.Property<int>("StatusCheckAttempts")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0)
+                        .HasColumnName("status_check_attempts");
 
                     b.Property<string>("TenantId")
                         .IsRequired()
@@ -238,6 +252,9 @@ namespace EcfDgii.Client.Infrastructure.Persistence.Migrations
                     b.HasIndex("RncEmisor", "ENcf")
                         .IsUnique()
                         .HasDatabaseName("uq_ecf_documents_rnc_emisor_encf");
+
+                    b.HasIndex("State", "LastStatusCheckAt")
+                        .HasDatabaseName("ix_ecf_documents_state_last_status_check_at");
 
                     b.HasIndex("TenantId", "SourceTxnId")
                         .IsUnique()
