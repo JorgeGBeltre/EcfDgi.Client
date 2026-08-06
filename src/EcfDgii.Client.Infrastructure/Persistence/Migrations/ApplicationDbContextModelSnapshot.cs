@@ -439,7 +439,7 @@ namespace EcfDgii.Client.Infrastructure.Persistence.Migrations
                             CreatedBy = "System",
                             Email = "admin@ecfdgii.client.com",
                             IsDeleted = false,
-                            PasswordHash = "$2a$11$yHgpsPOsooH4yxAXvMiRXO.mA22AwAaRY.eb69RmF3v1JZBmu3T56",
+                            PasswordHash = "$2a$11$TrZocoksYo3ZzpTKy5XdZuw6LBumk7obuD5Viyzo/dTsdAA3ikkDW",
                             Role = "Admin",
                             Username = "admin"
                         });
