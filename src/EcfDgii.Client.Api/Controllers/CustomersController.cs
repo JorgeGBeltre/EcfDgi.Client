@@ -12,7 +12,7 @@ using EcfDgii.Client.Application.Customers.Queries.GetCustomerById;
 
 namespace EcfDgii.Client.Api.Controllers
 {
-    [Authorize]
+    [Authorize(Policy = "UserOrWorker")]
     public class CustomersController : ApiControllerBase
     {
         [HttpGet]

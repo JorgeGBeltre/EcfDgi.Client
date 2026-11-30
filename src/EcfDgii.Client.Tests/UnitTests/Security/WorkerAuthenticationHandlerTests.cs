@@ -170,6 +170,50 @@ namespace UnitTests.Security
             Assert.Equal("*", result.Principal?.FindFirst("allowed_rncs")?.Value);
         }
 
+        [Fact]
+        public async Task ChunkedBodyExceedingMaxLimit_WithoutContentLengthHeader_ReturnsFail()
+        {
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+            var nonce = Guid.NewGuid().ToString("N");
+            var oversizedBytes = new byte[(10 * 1024 * 1024) + 128];
+            Array.Fill(oversizedBytes, (byte)'A');
+
+            var context = new DefaultHttpContext();
+            context.Request.Method = "POST";
+            context.Request.Path = "/api/test";
+            context.Request.Body = new NonLengthReportingStream(oversizedBytes);
+            context.Request.ContentLength = null;
+
+            context.Request.Headers[WorkerAuthenticationHandler.KeyIdHeader] = "worker-key-1";
+            context.Request.Headers[WorkerAuthenticationHandler.TimestampHeader] = timestamp;
+            context.Request.Headers[WorkerAuthenticationHandler.NonceHeader] = nonce;
+            context.Request.Headers[WorkerAuthenticationHandler.SignatureHeader] = "dummy-signature";
+
+            var handler = CreateHandler(context);
+            var result = await handler.AuthenticateAsync();
+
+            Assert.False(result.Succeeded);
+            Assert.Contains("exceeds max allowed size", result.Failure?.Message);
+        }
+
+        private sealed class NonLengthReportingStream : Stream
+        {
+            private readonly MemoryStream _inner;
+            public NonLengthReportingStream(byte[] data) => _inner = new MemoryStream(data);
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => _inner.ReadAsync(buffer, cancellationToken);
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => _inner.ReadAsync(buffer, offset, count, cancellationToken);
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+
         private WorkerAuthenticationHandler CreateHandler(HttpContext context)
         {
             var handler = new WorkerAuthenticationHandler(
