@@ -53,23 +53,6 @@ try
         options.SizeLimit = 100_000;
     });
     builder.Services.AddResponseCompression();
-    builder.Services.AddRateLimiter(options =>
-    {
-        options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-        options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
-        {
-            var key = httpContext.User.FindFirst("worker_key_id")?.Value
-                ?? httpContext.Connection.RemoteIpAddress?.ToString()
-                ?? "anonymous";
-            return RateLimitPartition.GetFixedWindowLimiter(key, _ => new FixedWindowRateLimiterOptions
-            {
-                PermitLimit = 600,
-                Window = TimeSpan.FromMinutes(1),
-                QueueProcessingOrder = QueueProcessingOrder.OldestFirst,
-                QueueLimit = 20
-            });
-        });
-    });
     builder.Services.AddHttpContextAccessor();
     builder.Services.AddScoped<ICurrentUserService, CurrentUserService>();
     builder.Services.AddSingleton<IClock, SystemClock>();
@@ -285,11 +268,16 @@ try
 
     if (!app.Environment.IsDevelopment())
     {
-        var configuredJwtSecret = jwtSettings?.Secret;
-        if (string.IsNullOrWhiteSpace(configuredJwtSecret) || configuredJwtSecret == "DefaultSecretKeyForTesting_MustBeAtLeast32Bytes!")
+        var configuredJwtSecret = app.Configuration["JwtSettings:Secret"]
+            ?? app.Configuration["JWT_SECRET"]
+            ?? app.Configuration["Jwt:SecretKey"]
+            ?? jwtSettings?.Secret;
+        if (string.IsNullOrWhiteSpace(configuredJwtSecret) ||
+            configuredJwtSecret == "DefaultSecretKeyForTesting_MustBeAtLeast32Bytes!" ||
+            Encoding.UTF8.GetByteCount(configuredJwtSecret) < 32)
         {
             throw new InvalidOperationException(
-                "CRITICAL SECURITY FAIL-FAST: JwtSettings:Secret is missing or configured with the insecure default value in a Non-Development environment.");
+                "CRITICAL SECURITY FAIL-FAST: JwtSettings:Secret is missing, shorter than 32 bytes, or configured with the insecure default value in a Non-Development environment.");
         }
     }
 
@@ -357,10 +345,17 @@ try
 
     var forwardedHeadersOptions = new ForwardedHeadersOptions
     {
-        ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto
+        ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto,
+        ForwardLimit = 1
     };
     forwardedHeadersOptions.KnownIPNetworks.Clear();
     forwardedHeadersOptions.KnownProxies.Clear();
+    forwardedHeadersOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(System.Net.IPAddress.Loopback, 8));
+    forwardedHeadersOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(System.Net.IPAddress.Parse("10.0.0.0"), 8));
+    forwardedHeadersOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(System.Net.IPAddress.Parse("172.16.0.0"), 12));
+    forwardedHeadersOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(System.Net.IPAddress.Parse("192.168.0.0"), 16));
+    forwardedHeadersOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(System.Net.IPAddress.IPv6Loopback, 128));
+    forwardedHeadersOptions.KnownIPNetworks.Add(new System.Net.IPNetwork(System.Net.IPAddress.Parse("fc00::"), 7));
     app.UseForwardedHeaders(forwardedHeadersOptions);
 
     app.UseSerilogRequestLogging();

@@ -101,9 +101,38 @@ namespace EcfDgii.Client.Api.Infrastructure.Security
             string bodyStr = string.Empty;
             if (Request.Body.CanRead)
             {
-                using var reader = new StreamReader(Request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
-                bodyStr = await reader.ReadToEndAsync();
-                Request.Body.Position = 0;
+                var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(8192);
+                try
+                {
+                    using var ms = new MemoryStream();
+                    long totalRead = 0;
+                    while (true)
+                    {
+                        var read = await Request.Body.ReadAsync(buffer.AsMemory(0, buffer.Length), Context.RequestAborted);
+                        if (read == 0)
+                        {
+                            break;
+                        }
+                        totalRead += read;
+                        if (totalRead > MaxRequestBodySizeBytes)
+                        {
+                            return AuthenticateResult.Fail($"Request body exceeds max allowed size of {MaxRequestBodySizeBytes} bytes.");
+                        }
+                        ms.Write(buffer, 0, read);
+                    }
+                    ms.Position = 0;
+                    using var reader = new StreamReader(ms, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                    bodyStr = await reader.ReadToEndAsync();
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+                }
+
+                if (Request.Body.CanSeek)
+                {
+                    Request.Body.Position = 0;
+                }
             }
             Context.Items["RawRequestBody"] = bodyStr;
 
@@ -156,7 +185,7 @@ namespace EcfDgii.Client.Api.Infrastructure.Security
 
             var authResult = await HandleAuthenticateOnceAsync();
             var message = authResult.Failure?.Message ?? "Unauthorized worker request.";
-            await Response.WriteAsync($"{{\"error\":\"{message}\"}}");
+            await Response.WriteAsync(System.Text.Json.JsonSerializer.Serialize(new { error = message }));
         }
     }
 }

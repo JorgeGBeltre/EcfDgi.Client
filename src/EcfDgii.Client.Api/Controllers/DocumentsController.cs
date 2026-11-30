@@ -193,8 +193,9 @@ namespace EcfDgii.Client.Api.Controllers
                         throw new EcfSigningException("El tamaño del certificado digital provisto excede el límite máximo permitido de 2 MB.");
                     }
                     var pwd = certDto.Password ?? string.Empty;
-                    var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{tenantId}:{rncEmisor}:{pwd}:{certDto.CertificateBase64}")));
+                    var fingerprint = ComputeCertificateCacheFingerprint(tenantId, rncEmisor, pwd, certDto.CertificateBase64);
                     var now = _clock.UtcNow;
+                    DrainRetiredSigners(now);
                     if (_pkcs12SignerCache.TryGetValue(fingerprint, out var cachedEntry) && cachedEntry.ExpiresAt > now)
                     {
                         return cachedEntry.Signer;
@@ -218,16 +219,46 @@ namespace EcfDgii.Client.Api.Controllers
                     {
                         foreach (var kvp in _pkcs12SignerCache)
                         {
-                            if (kvp.Value.ExpiresAt <= now)
+                            if (kvp.Value.ExpiresAt <= now && _pkcs12SignerCache.TryRemove(kvp.Key, out var expired))
                             {
-                                _pkcs12SignerCache.TryRemove(kvp.Key, out _);
+                                EnqueueSignerForRetirement(expired.Signer, now);
                             }
                         }
                     }
-                    if (_pkcs12SignerCache.Count < 128)
+
+                    if (_pkcs12SignerCache.Count >= 128)
                     {
-                        _pkcs12SignerCache[fingerprint] = (loadedSigner, now.AddMinutes(15));
+                        string? oldestKey = null;
+                        var oldestExp = DateTimeOffset.MaxValue;
+                        foreach (var kvp in _pkcs12SignerCache)
+                        {
+                            if (kvp.Value.ExpiresAt < oldestExp)
+                            {
+                                oldestExp = kvp.Value.ExpiresAt;
+                                oldestKey = kvp.Key;
+                            }
+                        }
+                        if (oldestKey != null && _pkcs12SignerCache.TryRemove(oldestKey, out var evicted))
+                        {
+                            EnqueueSignerForRetirement(evicted.Signer, now);
+                        }
                     }
+
+                    if (_pkcs12SignerCache.TryGetValue(fingerprint, out var previous) &&
+                        !ReferenceEquals(previous.Signer, loadedSigner) &&
+                        _pkcs12SignerCache.TryUpdate(fingerprint, (loadedSigner, now.AddMinutes(15)), previous))
+                    {
+                        EnqueueSignerForRetirement(previous.Signer, now);
+                        return loadedSigner;
+                    }
+
+                    var stored = _pkcs12SignerCache.GetOrAdd(fingerprint, (loadedSigner, now.AddMinutes(15)));
+                    if (!ReferenceEquals(stored.Signer, loadedSigner))
+                    {
+                        loadedSigner.Dispose();
+                        return stored.Signer;
+                    }
+
                     return loadedSigner;
                 }
                 catch (EcfSigningException)
@@ -310,6 +341,45 @@ namespace EcfDgii.Client.Api.Controllers
         }
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (IEcfXmlSigner Signer, DateTimeOffset ExpiresAt)> _pkcs12SignerCache = new();
+        private static readonly System.Collections.Concurrent.ConcurrentQueue<(IEcfXmlSigner Signer, DateTimeOffset DisposeAfter)> _retiredPkcs12Signers = new();
+        private static readonly byte[] FingerprintSeparator = new[] { (byte)':' };
+
+        private static string ComputeCertificateCacheFingerprint(string tenantId, string rncEmisor, string password, string certificateBase64)
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            hash.AppendData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(tenantId.AsSpan()));
+            hash.AppendData(FingerprintSeparator);
+            hash.AppendData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(rncEmisor.AsSpan()));
+            hash.AppendData(FingerprintSeparator);
+            hash.AppendData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(password.AsSpan()));
+            hash.AppendData(FingerprintSeparator);
+            hash.AppendData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(certificateBase64.AsSpan()));
+            Span<byte> digest = stackalloc byte[32];
+            hash.GetHashAndReset(digest);
+            return Convert.ToHexString(digest);
+        }
+
+        private static void EnqueueSignerForRetirement(IEcfXmlSigner signer, DateTimeOffset now)
+        {
+            _retiredPkcs12Signers.Enqueue((signer, now.AddMinutes(2)));
+        }
+
+        private static void DrainRetiredSigners(DateTimeOffset now)
+        {
+            while (_retiredPkcs12Signers.TryPeek(out var head) && head.DisposeAfter <= now)
+            {
+                if (_retiredPkcs12Signers.TryDequeue(out var item) && item.Signer is IDisposable disposable)
+                {
+                    try
+                    {
+                        disposable.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
 
         private IEcfClient ResolveEcfClient(string rncEmisor, IEcfXmlSigner signer, AmbienteEnum ambiente, bool isDefaultFallback = true)
         {
