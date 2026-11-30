@@ -29,7 +29,13 @@ jobs:
         run: dotnet restore EcfDgii.Client.slnx
 
       - name: Escaneo de vulnerabilidades en dependencias NuGet
-        run: dotnet list EcfDgii.Client.slnx package --vulnerable --include-transitive
+        run: |
+          VULN_OUTPUT=$(dotnet list EcfDgii.Client.slnx package --vulnerable --include-transitive)
+          echo "$VULN_OUTPUT"
+          if echo "$VULN_OUTPUT" | grep -qiE "has the following vulnerable packages|Critical|High"; then
+            echo "ERROR: High or Critical NuGet package vulnerabilities detected."
+            exit 1
+          fi
 
       - name: Compilar solución
         run: dotnet build EcfDgii.Client.slnx -c Release --no-restore
@@ -80,6 +86,7 @@ jobs:
       - name: Publicar API EcfDgi.Client
         run: |
           dotnet publish src/EcfDgii.Client.Api/EcfDgii.Client.Api.csproj -c Release -o ./publish /p:UseAppHost=false
+          rm -f publish/appsettings*.json
 
       - name: Preparar Dockerfile para Runtime
         run: |
