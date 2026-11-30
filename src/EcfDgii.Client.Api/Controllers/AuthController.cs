@@ -1,4 +1,5 @@
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using EcfDgii.Client.Application.Auth.Commands.Login;
 using EcfDgii.Client.Application.Auth.Commands.Register;
@@ -8,6 +9,7 @@ namespace EcfDgii.Client.Api.Controllers
 {
     public class AuthController : ApiControllerBase
     {
+        [Authorize(Roles = "Admin,SuperAdmin")]
         [HttpPost("register")]
         public async Task<ActionResult<AuthResponseDto>> Register(RegisterUserCommand command)
         {
@@ -21,6 +23,7 @@ namespace EcfDgii.Client.Api.Controllers
             return Ok(result.Value);
         }
 
+        [AllowAnonymous]
         [HttpPost("login")]
         public async Task<ActionResult<AuthResponseDto>> Login(LoginUserCommand command)
         {
