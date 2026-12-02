@@ -1304,5 +1304,64 @@ namespace EcfDgii.Client.UnitTests.Documents
             Assert.Contains("[1381]", json);
             sequenceManagerMock.Verify(s => s.GetNextEncfAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         }
+
+        [Fact]
+        public async Task RetroactiveCreditNote_WithoutFechaNcfModificado_DefaultsFechaNcfModificadoToFechaEmision()
+        {
+            var db = NewDb();
+            var sequenceManagerMock = new Mock<IEcfSequenceManager>();
+            sequenceManagerMock.Setup(s => s.GetNextEncfAsync(It.IsAny<string>(), "E34", It.IsAny<CancellationToken>()))
+                .ReturnsAsync("E340000000081");
+            var ecfClientMock = new Mock<IEcfClient>();
+            ecfClientMock.Setup(c => c.SendEcfAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new EcfRecepcionResponse { TrackId = "TRACK-NC-81" });
+            var signerMock = new Mock<IEcfXmlSigner>();
+            signerMock.Setup(s => s.SignXml(It.IsAny<string>(), It.IsAny<string>())).Returns(FakeSignedXml);
+
+            var dto = MakeDto("TXN-NC-RETRO-81", "400000081");
+            dto.TipoComprobante = "E34";
+            dto.Header.FechaEmision = "2020-05-11";
+            dto.Header.RncComprador = "130000002";
+            dto.References = new CanonicalReferencesDto
+            {
+                CorrectsENcf = "B0100000042",
+                CodigoModificacion = 3,
+                FechaNcfModificado = null,
+                RazonModificacion = "Ajuste de monto"
+            };
+
+            var controller = MakeController(db, sequenceManagerMock, ecfClientMock, signerMock);
+            var result = await controller.SubmitCanonicalDocument(dto);
+
+            Assert.IsType<AcceptedResult>(result);
+            var stored = await db.EcfDocuments.SingleAsync();
+            Assert.Contains("<FechaEmision>11-05-2020</FechaEmision>", stored.XmlContent);
+            Assert.Contains("<FechaNCFModificado>11-05-2020</FechaNCFModificado>", stored.XmlContent);
+            Assert.Contains("<IndicadorNotaCredito>0</IndicadorNotaCredito>", stored.XmlContent);
+        }
+
+        [Fact]
+        public async Task CreditNote_WithFechaNcfModificadoAfterFechaEmision_ReturnsBadRequestWithoutAllocatingSequence()
+        {
+            var db = NewDb();
+            var sequenceManagerMock = new Mock<IEcfSequenceManager>();
+            var dto = MakeDto("TXN-NC-INVERTED-82", "400000082");
+            dto.TipoComprobante = "E34";
+            dto.Header.FechaEmision = "2026-11-04";
+            dto.Header.RncComprador = "130000002";
+            dto.References = new CanonicalReferencesDto
+            {
+                CorrectsENcf = "B0100000043",
+                CodigoModificacion = 1,
+                FechaNcfModificado = "2026-11-05",
+                RazonModificacion = "Anulacion"
+            };
+
+            var controller = MakeController(db, sequenceManagerMock, new Mock<IEcfClient>(), new Mock<IEcfXmlSigner>());
+            var result = await controller.SubmitCanonicalDocument(dto);
+
+            Assert.IsType<BadRequestObjectResult>(result);
+            sequenceManagerMock.Verify(s => s.GetNextEncfAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
     }
 }
