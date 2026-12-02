@@ -483,6 +483,21 @@ namespace EcfDgii.Client.Api.Controllers
                     return BadRequest(new { error = $"References.CodigoModificacion is required for TipoComprobante {dto.TipoComprobante}." });
                 }
 
+                if (!string.IsNullOrWhiteSpace(dto.References?.FechaNcfModificado))
+                {
+                    var normalizedEmision = NormalizeFechaDgii(dto.Header?.FechaEmision);
+                    var normalizedModificado = NormalizeFechaDgii(dto.References.FechaNcfModificado);
+                    if (DateTime.TryParseExact(normalizedEmision, DgiiDateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dtEmision) &&
+                        DateTime.TryParseExact(normalizedModificado, DgiiDateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dtModificado) &&
+                        dtModificado.Date > dtEmision.Date)
+                    {
+                        return BadRequest(new
+                        {
+                            error = $"References.FechaNcfModificado ({normalizedModificado}) no puede ser posterior a Header.FechaEmision ({normalizedEmision})."
+                        });
+                    }
+                }
+
                 if (string.Equals(dto.TipoComprobante, "E34", StringComparison.OrdinalIgnoreCase))
                 {
                     _logger.LogWarning(
@@ -2966,7 +2981,9 @@ namespace EcfDgii.Client.Api.Controllers
                 {
                     sb.AppendLine($"    <RNCOtroContribuyente>{EscapeXml(refs.RncOtroContribuyente.Trim())}</RNCOtroContribuyente>");
                 }
-                var fechaNcfModificado = NormalizeFechaDgii(refs.FechaNcfModificado);
+                var fechaNcfModificado = !string.IsNullOrWhiteSpace(refs.FechaNcfModificado)
+                    ? NormalizeFechaDgii(refs.FechaNcfModificado)
+                    : NormalizeFechaDgii(dto.Header?.FechaEmision);
                 sb.AppendLine($"    <FechaNCFModificado>{EscapeXml(fechaNcfModificado)}</FechaNCFModificado>");
                 if (refs.CodigoModificacion is { } codigo)
                 {
