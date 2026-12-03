@@ -483,21 +483,6 @@ namespace EcfDgii.Client.Api.Controllers
                     return BadRequest(new { error = $"References.CodigoModificacion is required for TipoComprobante {dto.TipoComprobante}." });
                 }
 
-                if (!string.IsNullOrWhiteSpace(dto.References?.FechaNcfModificado))
-                {
-                    var normalizedEmision = NormalizeFechaDgii(dto.Header?.FechaEmision);
-                    var normalizedModificado = NormalizeFechaDgii(dto.References.FechaNcfModificado);
-                    if (DateTime.TryParseExact(normalizedEmision, DgiiDateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dtEmision) &&
-                        DateTime.TryParseExact(normalizedModificado, DgiiDateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dtModificado) &&
-                        dtModificado.Date > dtEmision.Date)
-                    {
-                        return BadRequest(new
-                        {
-                            error = $"References.FechaNcfModificado ({normalizedModificado}) no puede ser posterior a Header.FechaEmision ({normalizedEmision})."
-                        });
-                    }
-                }
-
                 if (string.Equals(dto.TipoComprobante, "E34", StringComparison.OrdinalIgnoreCase))
                 {
                     _logger.LogWarning(
@@ -706,6 +691,12 @@ namespace EcfDgii.Client.Api.Controllers
                 return BadRequest(new { error = buyerRuleError });
             }
 
+            var modMetadataError = await ResolveAndValidateNoteModificationMetadataAsync(dto, tenantId, ambiente);
+            if (modMetadataError != null)
+            {
+                return BadRequest(new { error = modMetadataError });
+            }
+
             var creditNoteCapError = await ValidateCreditNoteCapAgainstModifiedDocumentAsync(dto, tenantId, ambiente);
             if (creditNoteCapError != null)
             {
@@ -798,6 +789,73 @@ namespace EcfDgii.Client.Api.Controllers
             ex.InnerException is PostgresException { SqlState: "23505" } pg
             && (pg.ConstraintName == TenantSourceTxnUniqueConstraint
                 || pg.ConstraintName?.Contains("tenant_source_txn", StringComparison.OrdinalIgnoreCase) == true);
+
+        private async Task<string?> ResolveAndValidateNoteModificationMetadataAsync(CanonicalDocumentDto dto, string tenantId, AmbienteEnum ambiente)
+        {
+            var isCreditNote = string.Equals(dto.TipoComprobante, "E34", StringComparison.OrdinalIgnoreCase);
+            var isDebitNote = string.Equals(dto.TipoComprobante, "E33", StringComparison.OrdinalIgnoreCase);
+            var isContingencyReplacement = dto.References?.CodigoModificacion == 4 && !string.IsNullOrWhiteSpace(dto.References.CorrectsENcf);
+
+            if ((!isCreditNote && !isDebitNote && !isContingencyReplacement) ||
+                dto.References == null ||
+                string.IsNullOrWhiteSpace(dto.References.CorrectsENcf))
+            {
+                return null;
+            }
+
+            var targetEncf = dto.References.CorrectsENcf.Trim();
+            if (targetEncf.StartsWith("E", StringComparison.OrdinalIgnoreCase))
+            {
+                var envStr = ambiente.ToString();
+                var rncEmisor = !string.IsNullOrWhiteSpace(dto.Header?.RncEmisor) ? dto.Header.RncEmisor.Trim() : _emisorRnc;
+                var modifiedDoc = await _db.EcfDocuments
+                    .AsNoTracking()
+                    .Where(d => d.ENcf == targetEncf &&
+                                (d.TenantId == tenantId || d.RncEmisor == rncEmisor) &&
+                                (d.Ambiente == null || d.Ambiente == envStr) &&
+                                d.State != "RejectedByDgii")
+                    .OrderByDescending(d => d.State == "AcceptedByDgii" ? 1 : 0)
+                    .ThenByDescending(d => d.CreatedAt)
+                    .FirstOrDefaultAsync();
+
+                if (modifiedDoc != null)
+                {
+                    var origXml = modifiedDoc.SignedXmlContent ?? modifiedDoc.XmlContent;
+                    var origFechaEmision = ExtractXmlElementValue(origXml, "FechaEmision");
+                    if (!string.IsNullOrWhiteSpace(origFechaEmision))
+                    {
+                        dto.References.FechaNcfModificado = NormalizeFechaDgii(origFechaEmision);
+                    }
+                    else if (modifiedDoc.ReceiptDate.HasValue)
+                    {
+                        dto.References.FechaNcfModificado = modifiedDoc.ReceiptDate.Value.ToString(DgiiDateFormat, CultureInfo.InvariantCulture);
+                    }
+                }
+            }
+
+            var normalizedEmision = NormalizeFechaDgii(dto.Header?.FechaEmision);
+            var normalizedModificado = !string.IsNullOrWhiteSpace(dto.References.FechaNcfModificado)
+                ? NormalizeFechaDgii(dto.References.FechaNcfModificado)
+                : normalizedEmision;
+
+            dto.References.FechaNcfModificado = normalizedModificado;
+
+            if (DateTime.TryParseExact(normalizedEmision, DgiiDateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dtEmision) &&
+                DateTime.TryParseExact(normalizedModificado, DgiiDateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dtModificado))
+            {
+                if (dtModificado.Date > dtEmision.Date)
+                {
+                    return $"References.FechaNcfModificado ({normalizedModificado}) no puede ser posterior a Header.FechaEmision ({normalizedEmision}).";
+                }
+
+                if (isCreditNote)
+                {
+                    dto.References.IndicadorNotaCredito = (dtEmision.Date - dtModificado.Date).TotalDays > 30 ? 1 : 0;
+                }
+            }
+
+            return null;
+        }
 
         private async Task<string?> ValidateCreditNoteCapAgainstModifiedDocumentAsync(CanonicalDocumentDto dto, string tenantId, AmbienteEnum ambiente)
         {
@@ -1049,10 +1107,42 @@ namespace EcfDgii.Client.Api.Controllers
                     return BadRequest(new { error = buyerRuleError });
                 }
 
+                var modMetadataError = await ResolveAndValidateNoteModificationMetadataAsync(dto, tenantId, effectiveAmbiente);
+                if (modMetadataError != null)
+                {
+                    return BadRequest(new { error = modMetadataError });
+                }
+
                 var creditNoteCapError = await ValidateCreditNoteCapAgainstModifiedDocumentAsync(dto, tenantId, effectiveAmbiente);
                 if (creditNoteCapError != null)
                 {
                     return BadRequest(new { error = creditNoteCapError });
+                }
+
+                if (!string.IsNullOrWhiteSpace(existingDoc.DgiiResponseXml) &&
+                    existingDoc.DgiiResponseXml.Contains("[156]", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(dto.TipoComprobante, "E34", StringComparison.OrdinalIgnoreCase))
+                {
+                    var prevXml = existingDoc.SignedXmlContent ?? existingDoc.XmlContent;
+                    var prevEmision = ExtractXmlElementValue(prevXml, "FechaEmision");
+                    var prevNcfMod = ExtractXmlElementValue(prevXml, "NCFModificado");
+                    var prevFechaMod = ExtractXmlElementValue(prevXml, "FechaNCFModificado");
+                    var prevIndicador = ExtractXmlElementValue(prevXml, "IndicadorNotaCredito");
+
+                    var nextEmision = NormalizeFechaDgii(dto.Header?.FechaEmision);
+                    var nextNcfMod = NcfNormalizer.Normalize(dto.References?.CorrectsENcf ?? string.Empty);
+                    var nextFechaMod = !string.IsNullOrWhiteSpace(dto.References?.FechaNcfModificado)
+                        ? NormalizeFechaDgii(dto.References.FechaNcfModificado)
+                        : nextEmision;
+                    var nextIndicador = (dto.References?.IndicadorNotaCredito ?? 0).ToString(CultureInfo.InvariantCulture);
+
+                    if (string.Equals(prevEmision, nextEmision, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(prevNcfMod, nextNcfMod, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(prevFechaMod, nextFechaMod, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(prevIndicador, nextIndicador, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return BadRequest(new { error = existingDoc.DgiiResponseXml });
+                    }
                 }
 
                 if (!string.IsNullOrWhiteSpace(existingDoc.DgiiResponseXml) &&
