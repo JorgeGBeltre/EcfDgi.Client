@@ -205,11 +205,11 @@ Used to reduce amounts, correct items, or fully annul previously issued electron
   - `1`: Issued after 30 calendar days (no ITBIS recovery rights).
 - **Reference Section**: Mandatory `<InformacionReferencia>`:
   - `<NCFModificado>`: The affected e-NCF (e.g., `E310000000150` or legacy Serie B NCF like `B0100000001`; truncated 9- or 10-digit ERP references are normalized automatically via `NcfNormalizer`).
-  - `<FechaNCFModificado>`: Emission date of the affected document in `dd-MM-yyyy` format.
+  - `<FechaNCFModificado>`: Emission date of the affected document in `dd-MM-yyyy` format (when `<NCFModificado>` resolves to a persisted e-CF in the active environment, its signed `<FechaEmision>` is enforced authoritatively).
   - `<CodigoModificacion>`: Modification code (`1` = Full annulment, `2` = Text correction, `3` = Amount correction, `4` = Contingency replacement).
   - `<RazonModificacion>`: Explanation of the correction (up to 90 characters).
 - **Pre-Allocation Fiscal Guards & Conditional Schema Rules**:
-  - Enforces DGII Rule `[613]` (forbidding `<InformacionReferencia>` on non-`E33`/`E34` documents unless `CodigoModificacion = 4`) and DGII Rule `[615]` (blocking Credit Notes whose DOP total exceeds the modified invoice total before allocating an `e-NCF` sequence).
+  - Enforces DGII Rule `[156]` (authoritative `<IndicadorNotaCredito>` / `<FechaNCFModificado>` resolution against persisted e-CFs and duplicate sequence-burn blocking on unchanged rejected payloads), DGII Rule `[613]` (forbidding `<InformacionReferencia>` on non-`E33`/`E34` documents unless `CodigoModificacion = 4`), and DGII Rule `[615]` (blocking Credit Notes whose DOP total exceeds the modified invoice total before allocating an `e-NCF` sequence).
   - Automatically omits `<Comprador>` when modifying `E43`/`B13` (`Gastos Menores`), omits `<TipoIngresos>` when modifying expense e-CFs (`E41`, `E43`, `E47`), and omits `<IndicadorMontoGravado>`/`<TotalITBIS>` on 100% exempt notes.
 - **Transmission Method**: Asynchronous Reception endpoint (`/recepcion/api/facturaselectronicas`).
 

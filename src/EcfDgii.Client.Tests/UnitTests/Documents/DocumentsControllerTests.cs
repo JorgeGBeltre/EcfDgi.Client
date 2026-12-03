@@ -1363,5 +1363,189 @@ namespace EcfDgii.Client.UnitTests.Documents
             Assert.IsType<BadRequestObjectResult>(result);
             sequenceManagerMock.Verify(s => s.GetNextEncfAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         }
+
+        [Fact]
+        public async Task CreditNote_ModifyingAcceptedElectronicInvoiceWithin30Days_OverridesSpuriousOldFechaNcfModificadoAndEmitsIndicador0()
+        {
+            var db = NewDb();
+            db.EcfDocuments.Add(new EcfDocument
+            {
+                Id = Guid.NewGuid(),
+                TenantId = "default-tenant",
+                Ambiente = "PreCertificacion",
+                SourceTxnId = "TXN-ORIG-E31-500",
+                EditSequence = "100083500",
+                ENcf = "E310000000500",
+                RncEmisor = "101000001",
+                RncComprador = "130000002",
+                DocumentKind = "Invoice",
+                State = "AcceptedByDgii",
+                TotalAmount = 400000.00m,
+                ItbisAmount = 61016.95m,
+                SignedXmlContent = "<ECF><Encabezado><IdDoc><TipoeCF>31</TipoeCF><eNCF>E310000000500</eNCF></IdDoc><Emisor><RNCEmisor>101000001</RNCEmisor><FechaEmision>17-11-2026</FechaEmision></Emisor><Comprador><RNCComprador>130000002</RNCComprador></Comprador></Encabezado></ECF>",
+                CreatedAt = new DateTime(2026, 11, 17, 15, 0, 0, DateTimeKind.Utc),
+                UpdatedAt = new DateTime(2026, 11, 17, 15, 0, 0, DateTimeKind.Utc)
+            });
+            await db.SaveChangesAsync();
+
+            var sequenceManagerMock = new Mock<IEcfSequenceManager>();
+            sequenceManagerMock.Setup(s => s.GetNextEncfAsync(It.IsAny<string>(), "E34", It.IsAny<CancellationToken>()))
+                .ReturnsAsync("E340000000501");
+            var ecfClientMock = new Mock<IEcfClient>();
+            ecfClientMock.Setup(c => c.SendEcfAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new EcfRecepcionResponse { TrackId = "TRACK-NC-501" });
+            var signerMock = new Mock<IEcfXmlSigner>();
+            signerMock.Setup(s => s.SignXml(It.IsAny<string>(), It.IsAny<string>())).Returns(FakeSignedXml);
+
+            var dto = MakeDto("TXN-NC-501", "400009501");
+            dto.TipoComprobante = "E34";
+            dto.Header.FechaEmision = "2026-12-03";
+            dto.Header.RncComprador = "130000002";
+            dto.References = new CanonicalReferencesDto
+            {
+                CorrectsENcf = "E310000000500",
+                CodigoModificacion = 3,
+                FechaNcfModificado = "2025-03-04",
+                IndicadorNotaCredito = 1,
+                RazonModificacion = "Descuento parcial"
+            };
+
+            var controller = MakeController(db, sequenceManagerMock, ecfClientMock, signerMock);
+            var result = await controller.SubmitCanonicalDocument(dto);
+
+            Assert.IsType<AcceptedResult>(result);
+            var stored = await db.EcfDocuments.SingleAsync(d => d.SourceTxnId == "TXN-NC-501");
+            Assert.Contains("<FechaNCFModificado>17-11-2026</FechaNCFModificado>", stored.XmlContent);
+            Assert.DoesNotContain("04-03-2025", stored.XmlContent);
+            Assert.Contains("<IndicadorNotaCredito>0</IndicadorNotaCredito>", stored.XmlContent);
+        }
+
+        [Fact]
+        public async Task ReissueRejectedByDgii156_WhenModifiedElectronicInvoiceExistsWithin30Days_HealsFechaAndIndicador0()
+        {
+            var db = NewDb();
+            db.EcfDocuments.Add(new EcfDocument
+            {
+                Id = Guid.NewGuid(),
+                TenantId = "default-tenant",
+                Ambiente = "PreCertificacion",
+                SourceTxnId = "TXN-ORIG-E31-510",
+                EditSequence = "100083510",
+                ENcf = "E310000000510",
+                RncEmisor = "101000001",
+                RncComprador = "130000002",
+                DocumentKind = "Invoice",
+                State = "AcceptedByDgii",
+                TotalAmount = 50000.00m,
+                ItbisAmount = 7627.12m,
+                SignedXmlContent = "<ECF><Encabezado><IdDoc><TipoeCF>31</TipoeCF><eNCF>E310000000510</eNCF></IdDoc><Emisor><RNCEmisor>101000001</RNCEmisor><FechaEmision>17-11-2026</FechaEmision></Emisor><Comprador><RNCComprador>130000002</RNCComprador></Comprador></Encabezado></ECF>",
+                CreatedAt = new DateTime(2026, 11, 17, 15, 0, 0, DateTimeKind.Utc),
+                UpdatedAt = new DateTime(2026, 11, 17, 15, 0, 0, DateTimeKind.Utc)
+            });
+            db.EcfDocuments.Add(new EcfDocument
+            {
+                Id = Guid.NewGuid(),
+                TenantId = "default-tenant",
+                Ambiente = "PreCertificacion",
+                SourceTxnId = "TXN-NC-511",
+                EditSequence = "400009511",
+                ENcf = "E340000000511",
+                RncEmisor = "101000001",
+                RncComprador = "130000002",
+                DocumentKind = "Invoice",
+                State = "RejectedByDgii",
+                TotalAmount = 118.00m,
+                ItbisAmount = 18.00m,
+                DgiiResponseXml = "[Rechazado] [156] El campo IndicadorNotaCredito del área IdDoc de la sección Encabezado no es válido",
+                SignedXmlContent = "<ECF><Encabezado><IdDoc><TipoeCF>34</TipoeCF><eNCF>E340000000511</eNCF><IndicadorNotaCredito>1</IndicadorNotaCredito></IdDoc><Emisor><FechaEmision>03-12-2026</FechaEmision></Emisor></Encabezado><InformacionReferencia><NCFModificado>E310000000510</NCFModificado><FechaNCFModificado>04-03-2025</FechaNCFModificado><CodigoModificacion>3</CodigoModificacion></InformacionReferencia></ECF>",
+                CreatedAt = new DateTime(2026, 12, 3, 13, 0, 0, DateTimeKind.Utc),
+                UpdatedAt = new DateTime(2026, 12, 3, 13, 0, 0, DateTimeKind.Utc)
+            });
+            await db.SaveChangesAsync();
+
+            var sequenceManagerMock = new Mock<IEcfSequenceManager>();
+            sequenceManagerMock.Setup(s => s.GetNextEncfAsync(It.IsAny<string>(), "E34", It.IsAny<CancellationToken>()))
+                .ReturnsAsync("E340000000512");
+            var ecfClientMock = new Mock<IEcfClient>();
+            ecfClientMock.Setup(c => c.SendEcfAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new EcfRecepcionResponse { TrackId = "TRACK-NC-512" });
+            var signerMock = new Mock<IEcfXmlSigner>();
+            signerMock.Setup(s => s.SignXml(It.IsAny<string>(), It.IsAny<string>())).Returns(FakeSignedXml);
+
+            var dto = MakeDto("TXN-NC-511", "400009511");
+            dto.TipoComprobante = "E34";
+            dto.Header.FechaEmision = "2026-12-03";
+            dto.Header.RncComprador = "130000002";
+            dto.References = new CanonicalReferencesDto
+            {
+                CorrectsENcf = "E310000000510",
+                CodigoModificacion = 3,
+                FechaNcfModificado = "2025-03-04",
+                RazonModificacion = "Descuento parcial"
+            };
+
+            var controller = MakeController(db, sequenceManagerMock, ecfClientMock, signerMock);
+            var result = await controller.SubmitCanonicalDocument(dto);
+
+            Assert.IsType<AcceptedResult>(result);
+            var stored = await db.EcfDocuments.SingleAsync(d => d.SourceTxnId == "TXN-NC-511");
+            Assert.Equal("E340000000512", stored.ENcf);
+            Assert.Contains("<FechaNCFModificado>17-11-2026</FechaNCFModificado>", stored.XmlContent);
+            Assert.Contains("<IndicadorNotaCredito>0</IndicadorNotaCredito>", stored.XmlContent);
+        }
+
+        [Fact]
+        public async Task ReissueRejectedByDgii156_WhenExternalSerieBPayloadUnchanged_BlocksDuplicateSequenceBurn()
+        {
+            var db = NewDb();
+            db.EcfDocuments.Add(new EcfDocument
+            {
+                Id = Guid.NewGuid(),
+                TenantId = "default-tenant",
+                Ambiente = "PreCertificacion",
+                SourceTxnId = "TXN-NC-520",
+                EditSequence = "400009520",
+                ENcf = "E340000000520",
+                RncEmisor = "101000001",
+                RncComprador = "130000002",
+                DocumentKind = "Invoice",
+                State = "RejectedByDgii",
+                TotalAmount = 118.00m,
+                ItbisAmount = 18.00m,
+                DgiiResponseXml = "[Rechazado] [156] El campo IndicadorNotaCredito del área IdDoc de la sección Encabezado no es válido",
+                SignedXmlContent = "<ECF><Encabezado><IdDoc><TipoeCF>34</TipoeCF><eNCF>E340000000520</eNCF><IndicadorNotaCredito>1</IndicadorNotaCredito></IdDoc><Emisor><FechaEmision>03-12-2026</FechaEmision></Emisor></Encabezado><InformacionReferencia><NCFModificado>B0100080001</NCFModificado><FechaNCFModificado>04-03-2025</FechaNCFModificado><CodigoModificacion>3</CodigoModificacion></InformacionReferencia></ECF>",
+                CreatedAt = new DateTime(2026, 12, 3, 13, 0, 0, DateTimeKind.Utc),
+                UpdatedAt = new DateTime(2026, 12, 3, 13, 0, 0, DateTimeKind.Utc)
+            });
+            await db.SaveChangesAsync();
+
+            var sequenceManagerMock = new Mock<IEcfSequenceManager>();
+            sequenceManagerMock.Setup(s => s.GetNextEncfAsync(It.IsAny<string>(), "E34", It.IsAny<CancellationToken>()))
+                .ReturnsAsync("E340000000521");
+            var ecfClientMock = new Mock<IEcfClient>();
+            ecfClientMock.Setup(c => c.SendEcfAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new EcfRecepcionResponse { TrackId = "TRACK-NC-521" });
+            var signerMock = new Mock<IEcfXmlSigner>();
+            signerMock.Setup(s => s.SignXml(It.IsAny<string>(), It.IsAny<string>())).Returns(FakeSignedXml);
+            var dto = MakeDto("TXN-NC-520", "400009520");
+            dto.TipoComprobante = "E34";
+            dto.Header.FechaEmision = "2026-12-03";
+            dto.Header.RncComprador = "130000002";
+            dto.References = new CanonicalReferencesDto
+            {
+                CorrectsENcf = "B0100080001",
+                CodigoModificacion = 3,
+                FechaNcfModificado = "2025-03-04",
+                RazonModificacion = "Descuento parcial"
+            };
+
+            var controller = MakeController(db, sequenceManagerMock, ecfClientMock, signerMock);
+            var result = await controller.SubmitCanonicalDocument(dto);
+
+            var badReq = Assert.IsType<BadRequestObjectResult>(result);
+            var json = System.Text.Json.JsonSerializer.Serialize(badReq.Value);
+            Assert.Contains("[156]", json);
+            sequenceManagerMock.Verify(s => s.GetNextEncfAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
     }
 }
