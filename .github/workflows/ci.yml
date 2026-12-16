@@ -303,19 +303,37 @@ jobs:
               docker network create netbird
             fi
 
+            REDIS_IMAGE="redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe"
+            REDIS_GID=$(docker run --rm --entrypoint id "$REDIS_IMAGE" -g redis 2>/dev/null | tr -d '\r\n' || true)
+            if [ -z "$REDIS_GID" ]; then
+              REDIS_GID="1000"
+            fi
+
             REDIS_CONF_TMP="$REDIS_CONF.tmp"
             printf 'save 60 1\nloglevel notice\nrequirepass %s\n' "${REDIS_PASSWORD}" > "$REDIS_CONF_TMP"
-            chmod 600 "$REDIS_CONF_TMP"
+            chown "0:${REDIS_GID}" "$REDIS_CONF_TMP"
+            chmod 640 "$REDIS_CONF_TMP"
 
             REDIS_CONF_CHANGED="true"
             if [ -f "$REDIS_CONF" ] && cmp -s "$REDIS_CONF_TMP" "$REDIS_CONF"; then
-              REDIS_CONF_CHANGED="false"
+              CURRENT_REDIS_PERM=$(stat -c '%u:%g:%a' "$REDIS_CONF" 2>/dev/null || true)
+              if [ "$CURRENT_REDIS_PERM" = "0:${REDIS_GID}:640" ]; then
+                REDIS_CONF_CHANGED="false"
+              fi
             fi
             mv -f "$REDIS_CONF_TMP" "$REDIS_CONF"
-            chmod 600 "$REDIS_CONF"
+            chown "0:${REDIS_GID}" "$REDIS_CONF"
+            chmod 640 "$REDIS_CONF"
+
+            REDIS_PONG="false"
+            if docker ps -q -f "name=^/ecf-redis-db$" | grep -q .; then
+              if docker exec -e REDISCLI_AUTH="${REDIS_PASSWORD}" ecf-redis-db redis-cli ping 2>/dev/null | grep -q "PONG"; then
+                REDIS_PONG="true"
+              fi
+            fi
 
             NEEDS_REDIS_RECREATE="false"
-            if [ "$REDIS_CONF_CHANGED" = "true" ]; then
+            if [ "$REDIS_CONF_CHANGED" = "true" ] || [ "$REDIS_PONG" != "true" ]; then
               NEEDS_REDIS_RECREATE="true"
             elif ! docker ps -aq -f "name=^/ecf-redis-db$" | grep -q .; then
               NEEDS_REDIS_RECREATE="true"
@@ -333,10 +351,21 @@ jobs:
                 --restart unless-stopped \
                 -v ecf_redis_data:/data \
                 -v "$REDIS_CONF:/usr/local/etc/redis/redis.conf:ro" \
-                redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe \
+                "$REDIS_IMAGE" \
                 redis-server /usr/local/etc/redis/redis.conf
-            elif ! docker ps -q -f "name=^/ecf-redis-db$" | grep -q .; then
-              docker start ecf-redis-db
+
+              for r in 1 2 3 4 5 6 7 8 9 10; do
+                if docker exec -e REDISCLI_AUTH="${REDIS_PASSWORD}" ecf-redis-db redis-cli ping 2>/dev/null | grep -q "PONG"; then
+                  echo "Redis autenticado operativo (PONG)."
+                  break
+                fi
+                if [ "$r" -eq 10 ]; then
+                  echo "ERROR: ecf-redis-db no respondió PONG tras iniciar."
+                  docker logs ecf-redis-db --tail 25
+                  exit 1
+                fi
+                sleep 1
+              done
             fi
 
             mkdir -p "$DEPLOY_PATH/certificates"
