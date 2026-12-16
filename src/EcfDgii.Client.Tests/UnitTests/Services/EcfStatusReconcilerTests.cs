@@ -399,5 +399,116 @@ namespace EcfDgii.Client.UnitTests.Services
             ecfClientMock.Verify(c => c.ConsultarEstadoAsync(
                 "101000001", "E310000000002", It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         }
+
+        [Fact]
+        public async Task ReconcileAsync_UncertainDocsSignedWithWrongFallbackCert_ReSignsWithOfficialTenantCertAndRetransmits()
+        {
+            const string tenantRnc = "130000002";
+            using var wrongRsa = System.Security.Cryptography.RSA.Create(2048);
+            var wrongReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                $"CN=WRONG CERT, SERIALNUMBER={tenantRnc}, C=DO",
+                wrongRsa,
+                System.Security.Cryptography.HashAlgorithmName.SHA256,
+                System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+            using var wrongCert = wrongReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+            using var wrongSigner = new EcfDgii.Client.Infrastructure.Security.EcfXmlSigner(wrongCert, tenantRnc);
+
+            using var officialRsa = System.Security.Cryptography.RSA.Create(2048);
+            var officialReq = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                $"CN=EMPRESA OFICIAL SRL, SERIALNUMBER={tenantRnc}, C=DO",
+                officialRsa,
+                System.Security.Cryptography.HashAlgorithmName.SHA256,
+                System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+            using var officialCert = officialReq.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+            using var officialSigner = new EcfDgii.Client.Infrastructure.Security.EcfXmlSigner(officialCert, tenantRnc);
+
+            var unsignedE32 = $"<ECF><Encabezado><IdDoc><TipoeCF>32</TipoeCF><eNCF>E320000015853</eNCF></IdDoc><Emisor><RNCEmisor>{tenantRnc}</RNCEmisor></Emisor><Totales><MontoTotal>1500.00</MontoTotal></Totales></Encabezado></ECF>";
+            var wrongSignedE32 = wrongSigner.SignXml(unsignedE32, tenantRnc);
+            var wrongSecE32 = EcfDgii.Client.Infrastructure.Security.EcfSecurityUtils.CalcularCodigoSeguridad(wrongSignedE32);
+            var unsignedRfce = $"<RFCE><Encabezado><IdDoc><TipoeCF>32</TipoeCF><eNCF>E320000015853</eNCF></IdDoc><Emisor><RNCEmisor>{tenantRnc}</RNCEmisor></Emisor><Totales><MontoTotal>1500.00</MontoTotal></Totales><CodigoSeguridadeCF>{wrongSecE32}</CodigoSeguridadeCF></Encabezado></RFCE>";
+            var wrongSignedRfce = wrongSigner.SignXml(unsignedRfce, tenantRnc);
+
+            var unsignedE43 = $"<ECF><Encabezado><IdDoc><TipoeCF>43</TipoeCF><eNCF>E430000000068</eNCF></IdDoc><Emisor><RNCEmisor>{tenantRnc}</RNCEmisor></Emisor><Totales><MontoTotal>850.00</MontoTotal></Totales></Encabezado></ECF>";
+            var wrongSignedE43 = wrongSigner.SignXml(unsignedE43, tenantRnc);
+            var wrongSecE43 = EcfDgii.Client.Infrastructure.Security.EcfSecurityUtils.CalcularCodigoSeguridad(wrongSignedE43);
+
+            using var db = NewDb();
+            db.EcfDocuments.AddRange(
+                new EcfDocument
+                {
+                    RncEmisor = tenantRnc,
+                    ENcf = "E320000015853",
+                    SecurityCode = wrongSecE32,
+                    TenantId = "sede-principal-130000002",
+                    SourceTxnId = "TXN-E32-UNCERTAIN",
+                    EditSequence = "1",
+                    State = "Uncertain",
+                    Ambiente = "Produccion",
+                    TotalAmount = 1500.00m,
+                    CreatedAt = FixedNow.AddMinutes(-15),
+                    XmlContent = unsignedE32,
+                    SignedXmlContent = wrongSignedE32,
+                    SignedRfceContent = wrongSignedRfce
+                },
+                new EcfDocument
+                {
+                    RncEmisor = tenantRnc,
+                    ENcf = "E430000000068",
+                    SecurityCode = wrongSecE43,
+                    TenantId = "sede-principal-130000002",
+                    SourceTxnId = "TXN-E43-UNCERTAIN",
+                    EditSequence = "1",
+                    State = "Uncertain",
+                    Ambiente = "Produccion",
+                    TotalAmount = 850.00m,
+                    CreatedAt = FixedNow.AddMinutes(-15),
+                    XmlContent = unsignedE43,
+                    SignedXmlContent = wrongSignedE43
+                });
+            await db.SaveChangesAsync();
+
+            string? sentRfceXml = null;
+            string? sentE43Xml = null;
+            var ecfClientMock = new Mock<IEcfClient>();
+            ecfClientMock.Setup(c => c.ConsultarEstadoAsync(tenantRnc, It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ConsultaEstadoResponse { Estado = "No encontrado" });
+            ecfClientMock.Setup(c => c.SendRfceAsync(It.IsAny<string>(), $"{tenantRnc}E320000015853.xml", It.IsAny<CancellationToken>()))
+                .Callback<string, string, CancellationToken>((xml, _, _) => sentRfceXml = xml)
+                .ReturnsAsync(new RfceRecepcionResponse { Codigo = 1, Estado = "Aceptado" });
+            ecfClientMock.Setup(c => c.SendEcfAsync(It.IsAny<string>(), $"{tenantRnc}E430000000068.xml", It.IsAny<CancellationToken>()))
+                .Callback<string, string, CancellationToken>((xml, _, _) => sentE43Xml = xml)
+                .ReturnsAsync(new EcfRecepcionResponse { TrackId = "TRK-E43-HEALED" });
+
+            var resolverMock = new Mock<ITenantSignerResolver>();
+            resolverMock.Setup(r => r.ResolveSignerAsync(tenantRnc, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(officialSigner);
+
+            var evalNow = DateTime.UtcNow.AddMinutes(10);
+            var reconciler = new EcfStatusReconciler(
+                db,
+                ecfClientMock.Object,
+                MakeClockMock(evalNow).Object,
+                Options,
+                NullLogger<EcfStatusReconciler>.Instance,
+                signerResolver: resolverMock.Object,
+                dynamicClientFactory: (_, _, _) => ecfClientMock.Object);
+
+            var processed = await reconciler.ReconcileAsync(CancellationToken.None);
+            Assert.Equal(2, processed);
+
+            var healedE32 = db.EcfDocuments.Single(d => d.ENcf == "E320000015853");
+            Assert.Equal("AcceptedByDgii", healedE32.State);
+            Assert.NotEqual(wrongSecE32, healedE32.SecurityCode);
+            Assert.NotNull(sentRfceXml);
+            Assert.Equal(officialCert.Thumbprint, EcfDgii.Client.Infrastructure.Security.EcfSecurityUtils.ExtractEmbeddedCertificateThumbprint(sentRfceXml));
+            Assert.Contains($"<CodigoSeguridadeCF>{healedE32.SecurityCode}</CodigoSeguridadeCF>", sentRfceXml);
+
+            var healedE43 = db.EcfDocuments.Single(d => d.ENcf == "E430000000068");
+            Assert.Equal("Signed", healedE43.State);
+            Assert.Equal("TRK-E43-HEALED", healedE43.TrackId);
+            Assert.NotEqual(wrongSecE43, healedE43.SecurityCode);
+            Assert.NotNull(sentE43Xml);
+            Assert.Equal(officialCert.Thumbprint, EcfDgii.Client.Infrastructure.Security.EcfSecurityUtils.ExtractEmbeddedCertificateThumbprint(sentE43Xml));
+        }
     }
 }

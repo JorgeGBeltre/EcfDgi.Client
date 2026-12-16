@@ -69,7 +69,7 @@ try
         PollingInterval: TimeSpan.FromSeconds(Math.Max(5, pollingIntervalSeconds)),
         MinDocumentAge: TimeSpan.FromSeconds(Math.Max(1, minDocumentAgeSeconds)),
         MaxPollingWindow: TimeSpan.FromHours(pollingSection.GetValue("MaxPollingWindowHours", 72)),
-        BatchSize: pollingSection.GetValue("BatchSize", 50),
+        BatchSize: pollingSection.GetValue("BatchSize", 150),
         MinUncertainAge: TimeSpan.FromMinutes(Math.Max(1, minUncertainAgeMinutes)));
     builder.Services.AddSingleton(pollingOptions);
     builder.Services.AddHostedService<EcfStatusPollingBackgroundService>();

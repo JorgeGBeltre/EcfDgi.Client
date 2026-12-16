@@ -1983,26 +1983,45 @@ namespace EcfDgii.Client.Api.Controllers
                                 }
                                 else if (IsNotFoundByDgii(status))
                                 {
+                                    var needsReSign = !effectiveSigner.UsesFallbackCertificate &&
+                                                      (EcfSecurityUtils.HasMismatchedEmbeddedCertificate(doc.SignedRfceContent, effectiveSigner) ||
+                                                       EcfSecurityUtils.HasMismatchedEmbeddedCertificate(doc.SignedXmlContent, effectiveSigner));
+
                                     string signedRfce;
-                                    if (!string.IsNullOrWhiteSpace(doc.SignedRfceContent))
+                                    if (!needsReSign && !string.IsNullOrWhiteSpace(doc.SignedRfceContent))
                                     {
                                         signedRfce = doc.SignedRfceContent;
                                     }
                                     else
                                     {
-                                        if (string.IsNullOrWhiteSpace(doc.SignedXmlContent) && !string.IsNullOrWhiteSpace(doc.XmlContent))
+                                        var unsignedSource = !string.IsNullOrWhiteSpace(doc.XmlContent)
+                                            ? EcfSecurityUtils.StripXmlSignature(doc.XmlContent)
+                                            : (!string.IsNullOrWhiteSpace(doc.SignedXmlContent) ? EcfSecurityUtils.StripXmlSignature(doc.SignedXmlContent) : string.Empty);
+
+                                        if (!string.IsNullOrWhiteSpace(unsignedSource) && (needsReSign || string.IsNullOrWhiteSpace(doc.SignedXmlContent)))
                                         {
-                                            doc.SignedXmlContent = effectiveSigner.SignXml(doc.XmlContent, doc.RncEmisor);
+                                            doc.SignedXmlContent = effectiveSigner.SignXml(unsignedSource, doc.RncEmisor);
+                                            doc.SecurityCode = EcfSecurityUtils.CalcularCodigoSeguridad(doc.SignedXmlContent);
                                         }
-                                        if (string.IsNullOrWhiteSpace(doc.SecurityCode) && !string.IsNullOrWhiteSpace(doc.SignedXmlContent))
+                                        else if (string.IsNullOrWhiteSpace(doc.SecurityCode) && !string.IsNullOrWhiteSpace(doc.SignedXmlContent))
                                         {
                                             doc.SecurityCode = EcfSecurityUtils.CalcularCodigoSeguridad(doc.SignedXmlContent);
                                         }
 
-                                        var emisorRazon = ExtractRazonSocialEmisor(doc.XmlContent) ?? _emisorRazonSocial;
-                                        var rfceXml = BuildRfceXml(doc, null, emisorRazon);
+                                        string rfceXml;
+                                        if (needsReSign && !string.IsNullOrWhiteSpace(doc.SignedRfceContent) && !string.IsNullOrWhiteSpace(doc.SecurityCode))
+                                        {
+                                            rfceXml = EcfSecurityUtils.StripXmlSignatureAndUpdateRfceSecurityCode(doc.SignedRfceContent, doc.SecurityCode);
+                                        }
+                                        else
+                                        {
+                                            var emisorRazon = ExtractRazonSocialEmisor(doc.XmlContent) ?? _emisorRazonSocial;
+                                            rfceXml = BuildRfceXml(doc, null, emisorRazon);
+                                        }
+
                                         signedRfce = effectiveSigner.SignXml(rfceXml, doc.RncEmisor);
                                         doc.SignedRfceContent = signedRfce;
+                                        await _db.SaveChangesAsync();
                                     }
 
                                     if (_ecfClientOptions.ValidateSchemasLocal && !string.IsNullOrEmpty(_ecfClientOptions.XsdDirectoryPath))
@@ -2122,8 +2141,10 @@ namespace EcfDgii.Client.Api.Controllers
                                 else if (IsNotFoundByDgii(status) && (!string.IsNullOrWhiteSpace(doc.SignedXmlContent) || !string.IsNullOrWhiteSpace(doc.XmlContent)))
                                 {
                                     var fileName = $"{doc.RncEmisor}{doc.ENcf}.xml";
+                                    var needsReSign = !effectiveSigner.UsesFallbackCertificate &&
+                                                      EcfSecurityUtils.HasMismatchedEmbeddedCertificate(doc.SignedXmlContent, effectiveSigner);
                                     string signedXml;
-                                    if (!string.IsNullOrWhiteSpace(doc.SignedXmlContent))
+                                    if (!needsReSign && !string.IsNullOrWhiteSpace(doc.SignedXmlContent))
                                     {
                                         signedXml = doc.SignedXmlContent;
                                         if (string.IsNullOrWhiteSpace(doc.SecurityCode))
@@ -2133,9 +2154,13 @@ namespace EcfDgii.Client.Api.Controllers
                                     }
                                     else
                                     {
-                                        signedXml = effectiveSigner.SignXml(doc.XmlContent, doc.RncEmisor);
+                                        var unsignedSource = !string.IsNullOrWhiteSpace(doc.XmlContent)
+                                            ? EcfSecurityUtils.StripXmlSignature(doc.XmlContent)
+                                            : EcfSecurityUtils.StripXmlSignature(doc.SignedXmlContent!);
+                                        signedXml = effectiveSigner.SignXml(unsignedSource, doc.RncEmisor);
                                         doc.SignedXmlContent = signedXml;
                                         doc.SecurityCode = EcfSecurityUtils.CalcularCodigoSeguridad(signedXml);
+                                        await _db.SaveChangesAsync();
                                     }
 
                                     var response = await client.SendEcfAsync(signedXml, fileName);
@@ -2145,6 +2170,7 @@ namespace EcfDgii.Client.Api.Controllers
                                         doc.State = "Signed";
                                         doc.SentToDgiiAt = _clock.UtcNow.UtcDateTime;
                                         doc.DgiiResponseXml = $"Recibido por DGII. TrackId: {response.TrackId}";
+                                        await TryImmediateTrackIdResolutionAsync(doc, client);
                                         await _db.SaveChangesAsync();
                                         _logger.LogInformation("e-CF estándar {ENcf} retransmitido y recibido por DGII. TrackId={TrackId}", doc.ENcf, doc.TrackId);
                                     }

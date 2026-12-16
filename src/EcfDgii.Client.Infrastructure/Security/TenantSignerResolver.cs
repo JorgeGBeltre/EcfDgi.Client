@@ -103,6 +103,46 @@ namespace EcfDgii.Client.Infrastructure.Security
             return sha256.ComputeHash(System.Text.Encoding.UTF8.GetBytes(secret));
         }
 
+        private string EncryptPasswordV4(string plainText, string? tenantCode = null)
+        {
+            if (string.IsNullOrEmpty(plainText)) return string.Empty;
+
+            var primary = _configuration?["STORAGE_ENCRYPTION_KEY"] ?? _configuration?["StorageEncryption:Key"];
+            if (string.IsNullOrWhiteSpace(primary))
+            {
+                throw new System.Security.Cryptography.CryptographicException("STORAGE_ENCRYPTION_KEY must be configured explicitly to encrypt certificate passwords.");
+            }
+
+            var key = DeriveKeyV4(primary.Trim());
+            var nonceSize = System.Security.Cryptography.AesGcm.NonceByteSizes.MaxSize;
+            var tagSize = System.Security.Cryptography.AesGcm.TagByteSizes.MaxSize;
+            var nonce = new byte[nonceSize];
+            System.Security.Cryptography.RandomNumberGenerator.Fill(nonce);
+
+            var plainBytes = System.Text.Encoding.UTF8.GetBytes(plainText);
+            var cipherBytes = new byte[plainBytes.Length];
+            var tag = new byte[tagSize];
+
+            using (var aesGcm = new System.Security.Cryptography.AesGcm(key, tagSize))
+            {
+                aesGcm.Encrypt(nonce, plainBytes, cipherBytes, tag, GetAssociatedData(tenantCode, "v4"));
+            }
+
+            var combined = new byte[nonceSize + tagSize + cipherBytes.Length];
+            Buffer.BlockCopy(nonce, 0, combined, 0, nonceSize);
+            Buffer.BlockCopy(tag, 0, combined, nonceSize, tagSize);
+            Buffer.BlockCopy(cipherBytes, 0, combined, nonceSize + tagSize, cipherBytes.Length);
+
+            return PrefixV4 + Convert.ToBase64String(combined);
+        }
+
+        private static bool HasRecognizedEnvelopePrefix(string? value) =>
+            !string.IsNullOrEmpty(value) && (
+                value.StartsWith(PrefixV4, StringComparison.Ordinal) ||
+                value.StartsWith(PrefixV3, StringComparison.Ordinal) ||
+                value.StartsWith(PrefixV2, StringComparison.Ordinal) ||
+                value.StartsWith(PrefixV1, StringComparison.Ordinal));
+
         private string DecryptPassword(string? cipherTextOrPlain, string? tenantCode = null)
         {
             if (string.IsNullOrEmpty(cipherTextOrPlain)) return string.Empty;
@@ -228,59 +268,99 @@ namespace EcfDgii.Client.Infrastructure.Security
                         cmd.Parameters.AddWithValue("rnc", cleanRnc);
                         cmd.Parameters.AddWithValue("formattedRnc", formattedRnc);
 
-                        await using var reader = await cmd.ExecuteReaderAsync(ct);
-                        if (await reader.ReadAsync(ct))
+                        string? code = null;
+                        string? companyName = null;
+                        byte[]? rawData = null;
+                        var rawPassword = string.Empty;
+                        var foundTenantRow = false;
+
+                        await using (var reader = await cmd.ExecuteReaderAsync(ct))
                         {
-                            var code = reader["Code"] as string;
-                            var companyName = reader["CompanyName"] as string ?? code;
-                            var rawData = reader["CertificateRawData"] as byte[];
-                            var rawPassword = reader["CertificatePasswordEncrypted"] as string ?? string.Empty;
-                            var password = DecryptPassword(rawPassword, code);
-
-                            if (rawData != null && rawData.Length > 0)
+                            if (await reader.ReadAsync(ct))
                             {
-                                if (rawData.Length > 2 * 1024 * 1024)
+                                foundTenantRow = true;
+                                code = reader["Code"] as string;
+                                companyName = reader["CompanyName"] as string ?? code;
+                                rawData = reader["CertificateRawData"] as byte[];
+                                rawPassword = reader["CertificatePasswordEncrypted"] as string ?? string.Empty;
+                            }
+                        }
+
+                        if (foundTenantRow && rawData != null && rawData.Length > 0)
+                        {
+                            if (rawData.Length > 2 * 1024 * 1024)
+                            {
+                                _logger.LogError("El certificado para Tenant {Code} en base de datos excede 2 MB.", code);
+                                throw new EcfSigningException($"El certificado digital para el tenant {code} excede el límite de 2 MB.");
+                            }
+
+                            try
+                            {
+                                var password = HasRecognizedEnvelopePrefix(rawPassword)
+                                    ? DecryptPassword(rawPassword, code)
+                                    : rawPassword;
+                                var needsV4Upgrade = !string.IsNullOrEmpty(rawPassword) &&
+                                                     !rawPassword.StartsWith(PrefixV4, StringComparison.Ordinal);
+
+                                var cert = X509CertificateLoader.LoadPkcs12(rawData, password, X509KeyStorageFlags.EphemeralKeySet);
+                                var now = DateTime.UtcNow;
+                                if (cert.NotBefore > now || cert.NotAfter < now)
                                 {
-                                    _logger.LogError("El certificado para Tenant {Code} en base de datos excede 2 MB.", code);
-                                    throw new EcfSigningException($"El certificado digital para el tenant {code} excede el límite de 2 MB.");
+                                    _logger.LogError("Certificado digital para Tenant {Code} (RNC {Rnc}) está fuera del periodo de validez ({NotBefore} - {NotAfter}).", code, cleanRnc, cert.NotBefore, cert.NotAfter);
+                                    cert.Dispose();
+                                    throw new EcfSigningException($"El certificado digital para el tenant {code} (RNC {cleanRnc}) ha expirado o aún no es válido.");
                                 }
 
-                                try
+                                var signer = new EcfXmlSigner(cert, cleanRnc);
+                                if (!signer.ValidateCertificateSn(cleanRnc))
                                 {
-                                    var cert = X509CertificateLoader.LoadPkcs12(rawData, password, X509KeyStorageFlags.EphemeralKeySet);
-                                    var now = DateTime.UtcNow;
-                                    if (cert.NotBefore > now || cert.NotAfter < now)
-                                    {
-                                        _logger.LogError("Certificado digital para Tenant {Code} (RNC {Rnc}) está fuera del periodo de validez ({NotBefore} - {NotAfter}).", code, cleanRnc, cert.NotBefore, cert.NotAfter);
-                                        cert.Dispose();
-                                        throw new EcfSigningException($"El certificado digital para el tenant {code} (RNC {cleanRnc}) ha expirado o aún no es válido.");
-                                    }
+                                    _logger.LogError("El certificado para Tenant {Code} no contiene el RNC {Rnc} correspondiente.", code, cleanRnc);
+                                    signer.Dispose();
+                                    throw new EcfSigningException($"El certificado digital cargado para el tenant {code} no corresponde al RNC {cleanRnc}.");
+                                }
 
-                                    var signer = new EcfXmlSigner(cert, cleanRnc);
-                                    if (!signer.ValidateCertificateSn(cleanRnc))
+                                if (needsV4Upgrade && !string.IsNullOrWhiteSpace(code))
+                                {
+                                    try
                                     {
-                                        _logger.LogError("El certificado para Tenant {Code} no contiene el RNC {Rnc} correspondiente.", code, cleanRnc);
-                                        signer.Dispose();
-                                        throw new EcfSigningException($"El certificado digital cargado para el tenant {code} no corresponde al RNC {cleanRnc}.");
+                                        var upgradedV4 = EncryptPasswordV4(password, code);
+                                        const string updateSql = @"
+                                            UPDATE ""Tenants""
+                                            SET ""CertificatePasswordEncrypted"" = @encV4
+                                            WHERE ""Code"" = @code
+                                              AND ""CertificatePasswordEncrypted"" = @expectedOld;";
+                                        await using var updateCmd = new NpgsqlCommand(updateSql, conn);
+                                        updateCmd.Parameters.AddWithValue("encV4", upgradedV4);
+                                        updateCmd.Parameters.AddWithValue("code", code);
+                                        updateCmd.Parameters.AddWithValue("expectedOld", rawPassword);
+                                        var updatedRows = await updateCmd.ExecuteNonQueryAsync(ct);
+                                        if (updatedRows > 0)
+                                        {
+                                            _logger.LogInformation("Contraseña de certificado para Tenant {Code} migrada automáticamente a formato enc:v4:.", code);
+                                        }
                                     }
+                                    catch (Exception migEx)
+                                    {
+                                        _logger.LogWarning(migEx, "No se pudo persistir migración automática enc:v4: para Tenant {Code}.", code);
+                                    }
+                                }
 
-                                    _logger.LogInformation("Certificado digital cargado dinámicamente desde BD para RNC {Rnc} ({CompanyName})", cleanRnc, companyName);
-                                    if (_cache.TryRemove(cleanRnc, out var oldSigner))
-                                    {
-                                        oldSigner.Signer.Dispose();
-                                    }
-                                    _cache[cleanRnc] = (signer, DateTime.UtcNow.Add(CacheDuration));
-                                    return signer;
-                                }
-                                catch (EcfSigningException)
+                                _logger.LogInformation("Certificado digital cargado dinámicamente desde BD para RNC {Rnc} ({CompanyName})", cleanRnc, companyName);
+                                if (_cache.TryRemove(cleanRnc, out var oldSigner))
                                 {
-                                    throw;
+                                    oldSigner.Signer.Dispose();
                                 }
-                                catch (Exception ex)
-                                {
-                                    _logger.LogError(ex, "Fallo al instanciar certificado digital para Tenant {Code} (RNC {Rnc}) desde BD.", code, cleanRnc);
-                                    throw new EcfSigningException($"No se pudo cargar el certificado digital para el RNC {cleanRnc}.");
-                                }
+                                _cache[cleanRnc] = (signer, DateTime.UtcNow.Add(CacheDuration));
+                                return signer;
+                            }
+                            catch (EcfSigningException)
+                            {
+                                throw;
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogError(ex, "Fallo al instanciar certificado digital para Tenant {Code} (RNC {Rnc}) desde BD.", code, cleanRnc);
+                                throw new EcfSigningException($"No se pudo cargar el certificado digital para el RNC {cleanRnc}.");
                             }
                         }
                     }
