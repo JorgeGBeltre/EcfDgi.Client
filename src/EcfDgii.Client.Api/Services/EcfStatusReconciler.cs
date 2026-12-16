@@ -11,6 +11,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using EcfDgii.Client.Infrastructure;
 using EcfDgii.Client.Infrastructure.Configuration;
+using EcfDgii.Client.Infrastructure.Security;
 using EcfDgii.Client.Domain.Entities;
 using EcfDgii.Client.Domain.Common;
 
@@ -20,14 +21,14 @@ namespace EcfDgii.Client.Api.Services
         TimeSpan PollingInterval,
         TimeSpan MinDocumentAge,
         TimeSpan MaxPollingWindow,
-        int BatchSize = 50,
+        int BatchSize = 150,
         TimeSpan? MinUncertainAge = null)
     {
         public static EcfStatusPollingOptions Default => new(
             PollingInterval: TimeSpan.FromSeconds(15),
             MinDocumentAge: TimeSpan.FromSeconds(10),
             MaxPollingWindow: TimeSpan.FromHours(72),
-            BatchSize: 50,
+            BatchSize: 150,
             MinUncertainAge: TimeSpan.FromMinutes(2));
     }
 
@@ -38,7 +39,8 @@ namespace EcfDgii.Client.Api.Services
         EcfStatusPollingOptions options,
         ILogger<EcfStatusReconciler> logger,
         ITenantSignerResolver? signerResolver = null,
-        ICacheService? cacheService = null)
+        ICacheService? cacheService = null,
+        Func<string, EcfEnvironment, IEcfXmlSigner, IEcfClient>? dynamicClientFactory = null)
     {
         private static readonly HashSet<string> AcceptedEstados = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -85,7 +87,7 @@ namespace EcfDgii.Client.Api.Services
                 .ToListAsync(ct);
 
             var processed = 0;
-            var dynamicClients = new Dictionary<string, IEcfClient>(StringComparer.OrdinalIgnoreCase);
+            var dynamicClients = new Dictionary<string, (IEcfClient Client, IEcfXmlSigner? Signer)>(StringComparer.OrdinalIgnoreCase);
 
             try
             {
@@ -128,25 +130,39 @@ namespace EcfDgii.Client.Api.Services
                     try
                     {
                         var clientToUse = ecfClient;
+                        IEcfXmlSigner? activeSigner = null;
                         if (signerResolver != null && !string.IsNullOrWhiteSpace(doc.RncEmisor))
                         {
                             var env = EcfEnvironmentHelper.ResolveEcfEnvironment(doc.Ambiente);
                             var clientKey = $"{doc.RncEmisor}:{env}";
-                            if (!dynamicClients.TryGetValue(clientKey, out clientToUse!))
+                            if (dynamicClients.TryGetValue(clientKey, out var cachedEntry))
+                            {
+                                clientToUse = cachedEntry.Client;
+                                activeSigner = cachedEntry.Signer;
+                            }
+                            else
                             {
                                 try
                                 {
                                     var dynamicSigner = await signerResolver.ResolveSignerAsync(doc.RncEmisor, ct);
 
-                                    var clientOpts = new EcfClientOptions
+                                    if (dynamicClientFactory != null)
                                     {
-                                        RncEmisor = doc.RncEmisor,
-                                        Environment = env,
-                                        Mode = IntegrationMode.DgiiDirect,
-                                        ValidateSchemasLocal = false
-                                    };
-                                    clientToUse = new EcfClient(clientOpts, signer: dynamicSigner, cacheService: cacheService);
-                                    dynamicClients[clientKey] = clientToUse;
+                                        clientToUse = dynamicClientFactory(doc.RncEmisor, env, dynamicSigner);
+                                    }
+                                    else
+                                    {
+                                        var clientOpts = new EcfClientOptions
+                                        {
+                                            RncEmisor = doc.RncEmisor,
+                                            Environment = env,
+                                            Mode = IntegrationMode.DgiiDirect,
+                                            ValidateSchemasLocal = false
+                                        };
+                                        clientToUse = new EcfClient(clientOpts, signer: dynamicSigner, cacheService: cacheService);
+                                    }
+                                    activeSigner = dynamicSigner;
+                                    dynamicClients[clientKey] = (clientToUse, dynamicSigner);
                                 }
                                 catch (Exception resolveEx)
                                 {
@@ -215,15 +231,46 @@ namespace EcfDgii.Client.Api.Services
                             var signedPayloads = await db.EcfDocuments
                                 .AsNoTracking()
                                 .Where(d => d.Id == doc.Id)
-                                .Select(d => new { d.SignedRfceContent, d.SignedXmlContent })
+                                .Select(d => new { d.XmlContent, d.SignedRfceContent, d.SignedXmlContent })
                                 .FirstOrDefaultAsync(ct);
 
                             var isRfce = doc.ENcf.StartsWith("E32", StringComparison.OrdinalIgnoreCase) && doc.TotalAmount < 250000m;
                             var fileName = $"{doc.RncEmisor}{doc.ENcf}.xml";
+                            var signedXmlToSend = signedPayloads?.SignedXmlContent;
+                            var signedRfceToSend = signedPayloads?.SignedRfceContent;
 
-                            if (isRfce && !string.IsNullOrWhiteSpace(signedPayloads?.SignedRfceContent))
+                            if (activeSigner != null && !activeSigner.UsesFallbackCertificate)
                             {
-                                var rfceResp = await clientToUse.SendRfceAsync(signedPayloads.SignedRfceContent, fileName, ct);
+                                var needsReSign = EcfSecurityUtils.HasMismatchedEmbeddedCertificate(signedXmlToSend, activeSigner) ||
+                                                  (isRfce && EcfSecurityUtils.HasMismatchedEmbeddedCertificate(signedRfceToSend, activeSigner));
+                                if (needsReSign)
+                                {
+                                    var unsignedEcf = !string.IsNullOrWhiteSpace(signedPayloads?.XmlContent)
+                                        ? EcfSecurityUtils.StripXmlSignature(signedPayloads.XmlContent)
+                                        : (!string.IsNullOrWhiteSpace(signedXmlToSend) ? EcfSecurityUtils.StripXmlSignature(signedXmlToSend) : null);
+
+                                    if (!string.IsNullOrWhiteSpace(unsignedEcf))
+                                    {
+                                        signedXmlToSend = activeSigner.SignXml(unsignedEcf, doc.RncEmisor);
+                                        var newSecCode = EcfSecurityUtils.CalcularCodigoSeguridad(signedXmlToSend);
+
+                                        if (isRfce && !string.IsNullOrWhiteSpace(signedRfceToSend))
+                                        {
+                                            var unsignedRfce = EcfSecurityUtils.StripXmlSignatureAndUpdateRfceSecurityCode(signedRfceToSend, newSecCode);
+                                            signedRfceToSend = activeSigner.SignXml(unsignedRfce, doc.RncEmisor);
+                                        }
+
+                                        await UpdateReSignedPayloadsAsync(doc.Id, signedXmlToSend, signedRfceToSend, newSecCode, ct);
+                                        logger.LogInformation(
+                                            "e-CF Uncertain {ENcf} (RNC {RncEmisor}) re-firmado automáticamente con el certificado digital oficial del tenant (nuevo SecurityCode={SecurityCode}).",
+                                            doc.ENcf, doc.RncEmisor, newSecCode);
+                                    }
+                                }
+                            }
+
+                            if (isRfce && !string.IsNullOrWhiteSpace(signedRfceToSend))
+                            {
+                                var rfceResp = await clientToUse.SendRfceAsync(signedRfceToSend, fileName, ct);
                                 if (rfceResp != null && (rfceResp.Codigo == 1 || (rfceResp.Estado != null && AcceptedEstados.Contains(rfceResp.Estado.Trim()))))
                                 {
                                     newState = "AcceptedByDgii";
@@ -244,9 +291,9 @@ namespace EcfDgii.Client.Api.Services
                                         doc.ENcf, doc.Ambiente, dgiiResponseXml);
                                 }
                             }
-                            else if (!isRfce && !string.IsNullOrWhiteSpace(signedPayloads?.SignedXmlContent))
+                            else if (!isRfce && !string.IsNullOrWhiteSpace(signedXmlToSend))
                             {
-                                var ecfResp = await clientToUse.SendEcfAsync(signedPayloads.SignedXmlContent, fileName, ct);
+                                var ecfResp = await clientToUse.SendEcfAsync(signedXmlToSend, fileName, ct);
                                 if (ecfResp != null && !string.IsNullOrWhiteSpace(ecfResp.TrackId))
                                 {
                                     newState = "Signed";
@@ -283,13 +330,48 @@ namespace EcfDgii.Client.Api.Services
             }
             finally
             {
-                foreach (var disposable in dynamicClients.Values.OfType<IDisposable>())
+                foreach (var entry in dynamicClients.Values)
                 {
-                    disposable.Dispose();
+                    if (!ReferenceEquals(entry.Client, ecfClient) && entry.Client is IDisposable disposable)
+                    {
+                        disposable.Dispose();
+                    }
                 }
             }
 
             return processed;
+        }
+
+        private async Task UpdateReSignedPayloadsAsync(
+            Guid docId,
+            string signedXml,
+            string? signedRfce,
+            string securityCode,
+            CancellationToken ct)
+        {
+            if (db.Database.IsRelational())
+            {
+                await db.EcfDocuments
+                    .Where(d => d.Id == docId)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(d => d.SignedXmlContent, signedXml)
+                        .SetProperty(d => d.SignedRfceContent, d => signedRfce ?? d.SignedRfceContent)
+                        .SetProperty(d => d.SecurityCode, securityCode), ct);
+            }
+            else
+            {
+                var attached = await db.EcfDocuments.FindAsync(new object[] { docId }, ct);
+                if (attached != null)
+                {
+                    attached.SignedXmlContent = signedXml;
+                    if (!string.IsNullOrWhiteSpace(signedRfce))
+                    {
+                        attached.SignedRfceContent = signedRfce;
+                    }
+                    attached.SecurityCode = securityCode;
+                    await db.SaveChangesAsync(ct);
+                }
+            }
         }
 
         private async Task UpdateDocStatusAsync(

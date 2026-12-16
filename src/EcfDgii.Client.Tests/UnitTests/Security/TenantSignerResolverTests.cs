@@ -161,5 +161,33 @@ namespace EcfDgii.Client.UnitTests.Security
             var plaintextEx = Assert.Throws<TargetInvocationException>(() => decryptMethod.Invoke(rotatingResolver, new object?[] { "UnprefixedPlainPassword", tenantCode }));
             Assert.IsType<CryptographicException>(plaintextEx.InnerException);
         }
+
+        [Fact]
+        public void EncryptPasswordV4_RoundTripsWithDecryptPassword_AndBindsTenantAad()
+        {
+            const string storageKey = "PrimaryStorageEncryptionKey_MinimumThirtyTwoBytesLong_0123456789!";
+            const string tenantCode = "sede-principal-130000002";
+            const string plainLegacyPassword = "Legacy8C";
+
+            var resolver = CreateResolver(new Dictionary<string, string?>
+            {
+                ["STORAGE_ENCRYPTION_KEY"] = storageKey
+            });
+
+            var encryptMethod = typeof(TenantSignerResolver).GetMethod("EncryptPasswordV4", BindingFlags.NonPublic | BindingFlags.Instance);
+            var decryptMethod = typeof(TenantSignerResolver).GetMethod("DecryptPassword", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(encryptMethod);
+            Assert.NotNull(decryptMethod);
+
+            var encrypted = (string?)encryptMethod!.Invoke(resolver, new object?[] { plainLegacyPassword, tenantCode });
+            Assert.NotNull(encrypted);
+            Assert.StartsWith("enc:v4:", encrypted, StringComparison.Ordinal);
+
+            var decrypted = (string?)decryptMethod!.Invoke(resolver, new object?[] { encrypted, tenantCode });
+            Assert.Equal(plainLegacyPassword, decrypted);
+
+            var wrongTenantEx = Assert.Throws<TargetInvocationException>(() => decryptMethod.Invoke(resolver, new object?[] { encrypted, "other-tenant" }));
+            Assert.IsType<CryptographicException>(wrongTenantEx.InnerException);
+        }
     }
 }
