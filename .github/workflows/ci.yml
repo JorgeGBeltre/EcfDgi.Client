@@ -34,8 +34,8 @@ jobs:
         run: |
           VULN_OUTPUT=$(dotnet list EcfDgii.Client.slnx package --vulnerable --include-transitive)
           echo "$VULN_OUTPUT"
-          if echo "$VULN_OUTPUT" | grep -qiE "has the following vulnerable packages|Critical|High"; then
-            echo "ERROR: High or Critical NuGet package vulnerabilities detected."
+          if echo "$VULN_OUTPUT" | grep -qE "has the following vulnerable packages|^[[:space:]]*>[[:space:]]+[^[:space:]]+.*[[:space:]]+(Critical|High|Moderate|Low)([[:space:]]+|$)|warning NU190[1-4]:"; then
+            echo "ERROR: NuGet package vulnerabilities detected."
             exit 1
           fi
 
