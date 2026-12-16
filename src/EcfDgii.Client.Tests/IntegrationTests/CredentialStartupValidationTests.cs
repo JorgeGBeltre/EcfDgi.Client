@@ -31,7 +31,10 @@ namespace EcfDgii.Client.IntegrationTests
         }
 
         private WebApplicationFactory<Program> MakeFactory(
-            string environment, string? workerSecretKey, string? jwtSecret)
+            string environment,
+            string? workerSecretKey,
+            string? jwtSecret,
+            string? storageEncryptionKey = "a-real-dedicated-storage-encryption-secret-1234567890!")
         {
             return new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
             {
@@ -45,6 +48,7 @@ namespace EcfDgii.Client.IntegrationTests
                 builder.UseSetting("WorkerSecretKey", workerSecretKey);
                 builder.UseSetting("WORKER_SECRET_KEY", workerSecretKey);
                 builder.UseSetting("JwtSettings:Secret", jwtSecret);
+                builder.UseSetting("STORAGE_ENCRYPTION_KEY", storageEncryptionKey);
 
                 builder.ConfigureServices(services =>
                 {
@@ -119,9 +123,40 @@ namespace EcfDgii.Client.IntegrationTests
         [Fact]
         public void DefaultCredentials_DoNotPreventStartup_InDevelopment()
         {
-            using var factory = MakeFactory("Development", workerSecretKey: null, jwtSecret: null);
+            using var factory = MakeFactory("Development", workerSecretKey: null, jwtSecret: null, storageEncryptionKey: null);
 
             using var client = factory.CreateClient();
+        }
+
+        [Fact]
+        public void MissingStorageEncryptionKey_PreventsHostFromStarting_OutsideDevelopment()
+        {
+            using var factory = MakeFactory(
+                "Staging",
+                workerSecretKey: "a-real-rotated-worker-secret-1234567890",
+                jwtSecret: "a-real-jwt-secret-that-is-long-enough-1234567890",
+                storageEncryptionKey: null);
+
+            var ex = Record.Exception(() => factory.CreateClient());
+
+            Assert.NotNull(ex);
+            Assert.Contains("STORAGE_ENCRYPTION_KEY", ex!.ToString(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void CollapsedSecrets_JwtEqualsStorage_PreventsHostFromStarting_OutsideDevelopment()
+        {
+            const string reusedSecret = "a-reused-secret-that-is-long-enough-1234567890123456";
+            using var factory = MakeFactory(
+                "Staging",
+                workerSecretKey: "a-distinct-worker-secret-key-1234567890123456",
+                jwtSecret: reusedSecret,
+                storageEncryptionKey: reusedSecret);
+
+            var ex = Record.Exception(() => factory.CreateClient());
+
+            Assert.NotNull(ex);
+            Assert.Contains("distinct", ex!.ToString(), StringComparison.OrdinalIgnoreCase);
         }
     }
 }

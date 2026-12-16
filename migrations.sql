@@ -130,14 +130,6 @@ END $EF$;
 DO $EF$
 BEGIN
     IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20260805214117_InitialCreate') THEN
-    INSERT INTO users (id, created_at, created_by, deleted_at, deleted_by, email, is_deleted, password_hash, role, updated_at, updated_by, username)
-    VALUES ('9f3c7e09-e85d-452f-9877-c93d90fcb32d', TIMESTAMPTZ '2026-06-26T00:00:00Z', 'System', NULL, NULL, 'admin@ecfdgii.client.com', FALSE, '$2a$11$yHgpsPOsooH4yxAXvMiRXO.mA22AwAaRY.eb69RmF3v1JZBmu3T56', 'Admin', NULL, NULL, 'admin');
-    END IF;
-END $EF$;
-
-DO $EF$
-BEGIN
-    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20260805214117_InitialCreate') THEN
     CREATE INDEX ix_customers_rnc ON customers (rnc);
     END IF;
 END $EF$;
@@ -208,14 +200,6 @@ END $EF$;
 COMMIT;
 
 START TRANSACTION;
-
-DO $EF$
-BEGIN
-    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20260806123843_RotateSeededAdminPasswordHash') THEN
-    UPDATE users SET password_hash = '$2a$11$TrZocoksYo3ZzpTKy5XdZuw6LBumk7obuD5Viyzo/dTsdAA3ikkDW'
-    WHERE id = '9f3c7e09-e85d-452f-9877-c93d90fcb32d';
-    END IF;
-END $EF$;
 
 DO $EF$
 BEGIN

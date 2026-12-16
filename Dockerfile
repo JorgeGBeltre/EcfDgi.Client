@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine AS base
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine@sha256:9dd98219c969bce690111b002347724bbcb903c4604ec3bd09b452ed640b816a AS base
 RUN apk add --no-cache icu-libs tzdata && \
     mkdir -p /app/certificates && \
     addgroup -g 1000 appgroup && \
@@ -11,9 +11,9 @@ WORKDIR /app
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health
+  CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine@sha256:044eb0d119adb0b9f8a2a9ad039742d61aa70ff17a8e9d67648464250da0193e AS build
 ARG BUILD_CONFIGURATION=Release
 WORKDIR /src
 COPY ["src/EcfDgii.Client.Api/EcfDgii.Client.Api.csproj", "src/EcfDgii.Client.Api/"]

@@ -98,7 +98,7 @@ namespace EcfDgii.Client.Api.Infrastructure.Security
             }
 
             Request.EnableBuffering(bufferThreshold: 64 * 1024);
-            string bodyStr = string.Empty;
+            byte[] rawBodyBytes = Array.Empty<byte>();
             if (Request.Body.CanRead)
             {
                 var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(8192);
@@ -120,9 +120,7 @@ namespace EcfDgii.Client.Api.Infrastructure.Security
                         }
                         ms.Write(buffer, 0, read);
                     }
-                    ms.Position = 0;
-                    using var reader = new StreamReader(ms, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-                    bodyStr = await reader.ReadToEndAsync();
+                    rawBodyBytes = ms.ToArray();
                 }
                 finally
                 {
@@ -134,7 +132,8 @@ namespace EcfDgii.Client.Api.Infrastructure.Security
                     Request.Body.Position = 0;
                 }
             }
-            Context.Items["RawRequestBody"] = bodyStr;
+            Context.Items["RawRequestBodyBytes"] = rawBodyBytes;
+            Context.Items["RawRequestBody"] = rawBodyBytes.Length == 0 ? string.Empty : Encoding.UTF8.GetString(rawBodyBytes);
 
             var httpFeature = Context.Features.Get<IHttpRequestFeature>();
             var pathAndQuery = httpFeature?.RawTarget;
@@ -143,7 +142,7 @@ namespace EcfDgii.Client.Api.Infrastructure.Security
                 pathAndQuery = (Request.PathBase.HasValue ? Request.PathBase.Value : string.Empty) + Request.Path.Value + Request.QueryString.Value;
             }
 
-            var canonicalString = CanonicalRequestHelper.BuildCanonicalString(Request.Method, pathAndQuery, timestamp, nonce, bodyStr);
+            var canonicalString = CanonicalRequestHelper.BuildCanonicalString(Request.Method, pathAndQuery, timestamp, nonce, rawBodyBytes);
             var computedSignature = CanonicalRequestHelper.ComputeHmacSha256(keyInfo.Secret, canonicalString);
 
             var computedSigBytes = Encoding.UTF8.GetBytes(computedSignature);

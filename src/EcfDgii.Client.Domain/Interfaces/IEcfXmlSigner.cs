@@ -7,6 +7,7 @@ namespace EcfDgii.Client.Domain.Interfaces
         bool ValidateCertificateSn(string rncOCedula);
 
         bool UsesFallbackCertificate => false;
+        string? Thumbprint => null;
 
         void System.IDisposable.Dispose() { }
     }

@@ -17,6 +17,12 @@ namespace EcfDgii.Client.Infrastructure.Persistence.Configurations
             builder.Property(c => c.Id)
                 .HasColumnName("id");
 
+            builder.Property(c => c.TenantId)
+                .HasColumnName("tenant_id")
+                .HasMaxLength(100)
+                .HasDefaultValue("default-tenant")
+                .IsRequired();
+
             builder.Property(c => c.Name)
                 .HasColumnName("name")
                 .HasMaxLength(200)

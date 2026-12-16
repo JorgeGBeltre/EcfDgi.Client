@@ -196,6 +196,47 @@ namespace UnitTests.Security
             Assert.Contains("exceeds max allowed size", result.Failure?.Message);
         }
 
+        [Fact]
+        public async Task RawBytesBody_WithNonUtf8OrBomBytes_HashesExactWireBytes()
+        {
+            var keyId = "worker-key-1";
+            var secret = "SuperSecretKey123!";
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+            var nonce = Guid.NewGuid().ToString("N");
+
+            var bomPrefixedBytes = new byte[] { 0xEF, 0xBB, 0xBF, (byte)'{', (byte)'}' };
+            var unprefixedCanonical = CanonicalRequestHelper.BuildCanonicalString("POST", "/api/test", timestamp, nonce, "{}");
+            var forgedBomSignature = CanonicalRequestHelper.ComputeHmacSha256(secret, unprefixedCanonical);
+
+            var context1 = new DefaultHttpContext();
+            context1.Request.Method = "POST";
+            context1.Request.Path = "/api/test";
+            context1.Request.Body = new MemoryStream(bomPrefixedBytes);
+            context1.Request.Headers[WorkerAuthenticationHandler.KeyIdHeader] = keyId;
+            context1.Request.Headers[WorkerAuthenticationHandler.TimestampHeader] = timestamp;
+            context1.Request.Headers[WorkerAuthenticationHandler.NonceHeader] = nonce;
+            context1.Request.Headers[WorkerAuthenticationHandler.SignatureHeader] = forgedBomSignature;
+
+            var result1 = await CreateHandler(context1).AuthenticateAsync();
+            Assert.False(result1.Succeeded);
+
+            var nonce2 = Guid.NewGuid().ToString("N");
+            var exactRawCanonical = CanonicalRequestHelper.BuildCanonicalString("POST", "/api/test", timestamp, nonce2, bomPrefixedBytes);
+            var validRawSignature = CanonicalRequestHelper.ComputeHmacSha256(secret, exactRawCanonical);
+
+            var context2 = new DefaultHttpContext();
+            context2.Request.Method = "POST";
+            context2.Request.Path = "/api/test";
+            context2.Request.Body = new MemoryStream(bomPrefixedBytes);
+            context2.Request.Headers[WorkerAuthenticationHandler.KeyIdHeader] = keyId;
+            context2.Request.Headers[WorkerAuthenticationHandler.TimestampHeader] = timestamp;
+            context2.Request.Headers[WorkerAuthenticationHandler.NonceHeader] = nonce2;
+            context2.Request.Headers[WorkerAuthenticationHandler.SignatureHeader] = validRawSignature;
+
+            var result2 = await CreateHandler(context2).AuthenticateAsync();
+            Assert.True(result2.Succeeded);
+        }
+
         private sealed class NonLengthReportingStream : Stream
         {
             private readonly MemoryStream _inner;

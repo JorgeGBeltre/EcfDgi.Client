@@ -102,14 +102,21 @@ try
         ?? jwtSettings?.Secret;
     if (string.IsNullOrWhiteSpace(jwtSecretForKey))
     {
-        jwtSecretForKey = "DefaultSecretKeyForTesting_MustBeAtLeast32Bytes!";
+        if (builder.Environment.IsDevelopment())
+        {
+            jwtSecretForKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                "CRITICAL SECURITY FAIL-FAST: JwtSettings:Secret is missing, shorter than 32 bytes, or configured with the insecure default value in a Non-Development environment.");
+        }
     }
     var key = Encoding.UTF8.GetBytes(jwtSecretForKey);
 
     var validIssuers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
-        "EcfDgiiClientIssuer",
-        "Ecf.API"
+        "EcfDgiiClientIssuer"
     };
     if (!string.IsNullOrWhiteSpace(jwtSettings?.Issuer)) validIssuers.Add(jwtSettings.Issuer);
     if (!string.IsNullOrWhiteSpace(builder.Configuration["JWT_ISSUER"])) validIssuers.Add(builder.Configuration["JWT_ISSUER"]!);
@@ -117,7 +124,6 @@ try
     var validAudiences = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "EcfDgiiClientAudience",
-        "Ecf.Clients",
         "EcfDgiiClient"
     };
     if (!string.IsNullOrWhiteSpace(jwtSettings?.Audience)) validAudiences.Add(jwtSettings.Audience);
@@ -131,7 +137,7 @@ try
     .AddJwtBearer(options =>
     {
         options.RequireHttpsMetadata = false;
-        options.SaveToken = true;
+        options.SaveToken = false;
         options.TokenValidationParameters = new TokenValidationParameters
         {
             ValidateIssuerSigningKey = true,
@@ -140,7 +146,7 @@ try
             ValidIssuers = validIssuers,
             ValidateAudience = true,
             ValidAudiences = validAudiences,
-            ClockSkew = TimeSpan.FromMinutes(5)
+            ClockSkew = TimeSpan.FromMinutes(1)
         };
     })
     .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, EcfDgii.Client.Api.Infrastructure.Security.WorkerAuthenticationHandler>("WorkerAuth", null);
@@ -212,20 +218,39 @@ try
                 QueueProcessingOrder = System.Threading.RateLimiting.QueueProcessingOrder.OldestFirst
             });
         });
+        options.AddPolicy("fe-receptor", httpContext =>
+        {
+            var ipKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "anonymous";
+            return System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(ipKey, _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 30,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                QueueProcessingOrder = System.Threading.RateLimiting.QueueProcessingOrder.OldestFirst
+            });
+        });
+        options.AddPolicy("auth-login", httpContext =>
+        {
+            var ipKey = httpContext.Connection.RemoteIpAddress?.ToString() ?? "anonymous";
+            return System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(ipKey, _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 15,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                QueueProcessingOrder = System.Threading.RateLimiting.QueueProcessingOrder.OldestFirst
+            });
+        });
     });
 
     builder.Services.AddControllers(options =>
     {
         options.SuppressImplicitRequiredAttributeForNonNullableReferenceTypes = true;
-        options.ModelValidatorProviders.Clear();
     });
 
     builder.Services.Configure<ApiBehaviorOptions>(options =>
     {
         options.SuppressModelStateInvalidFilter = true;
     });
-
-    builder.Services.AddSingleton<Microsoft.AspNetCore.Mvc.ModelBinding.Validation.IObjectModelValidator, NullObjectModelValidator>();
 
     builder.Services.AddOpenApi();
 
@@ -244,7 +269,6 @@ try
         {
             tracing
                 .AddAspNetCoreInstrumentation()
-                .AddEntityFrameworkCoreInstrumentation()
                 .AddOtlpExporter();
         })
         .WithMetrics(metrics =>
@@ -259,25 +283,43 @@ try
     if (!app.Environment.IsDevelopment())
     {
         var workerSecret = app.Configuration["WORKER_SECRET_KEY"] ?? app.Configuration["WorkerSecretKey"];
-        if (string.IsNullOrWhiteSpace(workerSecret) || workerSecret == "WorkerSecretKey" || workerSecret.Contains("Default", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(workerSecret) ||
+            workerSecret == "WorkerSecretKey" ||
+            workerSecret.Contains("Default", StringComparison.OrdinalIgnoreCase) ||
+            Encoding.UTF8.GetByteCount(workerSecret) < 32)
         {
             throw new InvalidOperationException(
-                "CRITICAL SECURITY FAIL-FAST: WorkerSecretKey is missing or configured with the insecure default value in a Non-Development environment.");
+                "CRITICAL SECURITY FAIL-FAST: WorkerSecretKey is missing, shorter than 32 bytes, or configured with the insecure default value in a Non-Development environment.");
         }
-    }
 
-    if (!app.Environment.IsDevelopment())
-    {
         var configuredJwtSecret = app.Configuration["JwtSettings:Secret"]
             ?? app.Configuration["JWT_SECRET"]
             ?? app.Configuration["Jwt:SecretKey"]
             ?? jwtSettings?.Secret;
         if (string.IsNullOrWhiteSpace(configuredJwtSecret) ||
             configuredJwtSecret == "DefaultSecretKeyForTesting_MustBeAtLeast32Bytes!" ||
+            configuredJwtSecret.Contains("DevOnly", StringComparison.OrdinalIgnoreCase) ||
             Encoding.UTF8.GetByteCount(configuredJwtSecret) < 32)
         {
             throw new InvalidOperationException(
                 "CRITICAL SECURITY FAIL-FAST: JwtSettings:Secret is missing, shorter than 32 bytes, or configured with the insecure default value in a Non-Development environment.");
+        }
+
+        var storageSecret = app.Configuration["STORAGE_ENCRYPTION_KEY"] ?? app.Configuration["StorageEncryption:Key"];
+        if (string.IsNullOrWhiteSpace(storageSecret) ||
+            storageSecret.Contains("DevStorageKeyOnly", StringComparison.OrdinalIgnoreCase) ||
+            Encoding.UTF8.GetByteCount(storageSecret) < 32)
+        {
+            throw new InvalidOperationException(
+                "CRITICAL SECURITY FAIL-FAST: STORAGE_ENCRYPTION_KEY is missing, shorter than 32 bytes, or configured with an insecure default value in a Non-Development environment.");
+        }
+
+        if (string.Equals(workerSecret.Trim(), configuredJwtSecret.Trim(), StringComparison.Ordinal) ||
+            string.Equals(storageSecret.Trim(), configuredJwtSecret.Trim(), StringComparison.Ordinal) ||
+            string.Equals(storageSecret.Trim(), workerSecret.Trim(), StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "CRITICAL SECURITY FAIL-FAST: WORKER_SECRET_KEY, JWT_SECRET, and STORAGE_ENCRYPTION_KEY must be three distinct independent secrets.");
         }
     }
 
@@ -308,7 +350,7 @@ try
 
         try
         {
-            using var cert = X509CertificateLoader.LoadPkcs12FromFile(certPath, certPassword, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+            using var cert = X509CertificateLoader.LoadPkcs12FromFile(certPath, certPassword, X509KeyStorageFlags.EphemeralKeySet);
             var now = DateTime.Now;
             if (now < cert.NotBefore || now > cert.NotAfter)
             {
@@ -375,36 +417,33 @@ try
         }
     }
 
-    try
+    var autoMigrateOnStartup = app.Configuration.GetValue("Database:AutoMigrateOnStartup", true);
+    if (autoMigrateOnStartup)
     {
-        using var scope = app.Services.CreateScope();
-        var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        if (context.Database.IsRelational())
+        try
         {
-            EnsureMigrationHistoryBaseline(context);
-            try
+            using var scope = app.Services.CreateScope();
+            var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            if (context.Database.IsRelational())
             {
-                context.Database.Migrate();
-            }
-            catch (Exception ex) when (IsRelationAlreadyExists(ex))
-            {
-                Log.Warning(ex, "Database objects already exist. Marking baseline migrations as reconciled.");
                 EnsureMigrationHistoryBaseline(context);
                 try
                 {
                     context.Database.Migrate();
                 }
-                catch (Exception retryEx)
+                catch (Exception ex) when (IsRelationAlreadyExists(ex))
                 {
-                    Log.Warning(retryEx, "Second migration attempt after baseline reconciliation: {Message}", retryEx.Message);
+                    Log.Warning(ex, "Database objects already exist. Marking baseline migrations as reconciled.");
+                    EnsureMigrationHistoryBaseline(context);
+                    context.Database.Migrate();
                 }
             }
         }
-    }
-    catch (Exception ex)
-    {
-        Log.Fatal(ex, "Failed to apply database migrations on startup: {Message}", ex.Message);
-        throw;
+        catch (Exception ex)
+        {
+            Log.Fatal(ex, "Failed to apply database migrations on startup: {Message}", ex.Message);
+            throw;
+        }
     }
 
     app.UseResponseCompression();
@@ -459,6 +498,13 @@ static void EnsureMigrationHistoryBaseline(ApplicationDbContext context)
                     SELECT 1 FROM information_schema.tables
                     WHERE table_schema = 'public' AND table_name = 'customers'
                 ) THEN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = 'customers' AND column_name = 'tenant_id'
+                    ) THEN
+                        ALTER TABLE customers ADD COLUMN tenant_id character varying(100) NOT NULL DEFAULT 'default-tenant';
+                    END IF;
+
                     INSERT INTO ""__EFMigrationsHistory"" (""MigrationId"", ""ProductVersion"")
                     VALUES ('20260805214117_InitialCreate', '10.0.10')
                     ON CONFLICT (""MigrationId"") DO NOTHING;
@@ -466,6 +512,19 @@ static void EnsureMigrationHistoryBaseline(ApplicationDbContext context)
                     INSERT INTO ""__EFMigrationsHistory"" (""MigrationId"", ""ProductVersion"")
                     VALUES ('20260806123843_RotateSeededAdminPasswordHash', '10.0.10')
                     ON CONFLICT (""MigrationId"") DO NOTHING;
+                END IF;
+
+                IF EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = 'public' AND table_name = 'users'
+                ) THEN
+                    UPDATE users
+                    SET is_deleted = TRUE, deleted_at = NOW(), deleted_by = 'SecurityRemediation_M3'
+                    WHERE is_deleted = FALSE
+                      AND password_hash IN (
+                          '$2a$11$yHgpsPOsooH4yxAXvMiRXO.mA22AwAaRY.eb69RmF3v1JZBmu3T56',
+                          '$2a$11$TrZocoksYo3ZzpTKy5XdZuw6LBumk7obuD5Viyzo/dTsdAA3ikkDW'
+                      );
                 END IF;
 
                 IF EXISTS (

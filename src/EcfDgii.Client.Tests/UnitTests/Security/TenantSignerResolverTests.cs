@@ -68,15 +68,58 @@ namespace EcfDgii.Client.UnitTests.Security
         }
 
         [Fact]
-        public void DecryptPassword_EncV3WithJwtSettingsSecret_DecryptsCorrectly()
+        public void DecryptPassword_EncV4WithDedicatedStorageEncryptionKey_DecryptsCorrectly()
         {
-            const string sharedSecret = "UnitTestDummySharedSecretKey_MinimumThirtyTwoBytesLong_0123456789!";
+            const string storageKey = "DedicatedStorageEncryptionKey_MinimumThirtyTwoBytesLong_01234567!";
+            const string tenantCode = "sede-principal-130000003";
+            const string expectedPassword = "TestCertPasswordV4!";
+
+            var key = HKDF.DeriveKey(
+                HashAlgorithmName.SHA256,
+                Encoding.UTF8.GetBytes(storageKey),
+                32,
+                info: Encoding.UTF8.GetBytes("ecf:certificate-password:v4"));
+            var nonce = new byte[AesGcm.NonceByteSizes.MaxSize];
+            RandomNumberGenerator.Fill(nonce);
+            var plainBytes = Encoding.UTF8.GetBytes(expectedPassword);
+            var cipherBytes = new byte[plainBytes.Length];
+            var tag = new byte[AesGcm.TagByteSizes.MaxSize];
+            var aad = Encoding.UTF8.GetBytes($"tenant:{tenantCode.ToLowerInvariant()}|field:CertificatePassword|v4");
+
+            using (var aesGcm = new AesGcm(key, AesGcm.TagByteSizes.MaxSize))
+            {
+                aesGcm.Encrypt(nonce, plainBytes, cipherBytes, tag, aad);
+            }
+
+            var combined = new byte[nonce.Length + tag.Length + cipherBytes.Length];
+            Buffer.BlockCopy(nonce, 0, combined, 0, nonce.Length);
+            Buffer.BlockCopy(tag, 0, combined, nonce.Length, tag.Length);
+            Buffer.BlockCopy(cipherBytes, 0, combined, nonce.Length + tag.Length, cipherBytes.Length);
+            var envelope = "enc:v4:" + Convert.ToBase64String(combined);
+
+            var resolver = CreateResolver(new Dictionary<string, string?>
+            {
+                ["STORAGE_ENCRYPTION_KEY"] = storageKey
+            });
+
+            var decryptMethod = typeof(TenantSignerResolver).GetMethod("DecryptPassword", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(decryptMethod);
+
+            var decrypted = (string?)decryptMethod!.Invoke(resolver, new object?[] { envelope, tenantCode });
+            Assert.Equal(expectedPassword, decrypted);
+        }
+
+        [Fact]
+        public void DecryptPassword_EncV3WithPreviousStorageKeyDuringRotation_DecryptsAndRejectsJwtFallback()
+        {
+            const string legacyStorageKey = "LegacyStorageSecretForRotationTest_MinimumThirtyTwoBytes_01234567!";
+            const string newStorageKey = "RotatedStorageEncryptionKey_MinimumThirtyTwoBytesLong_987654321!";
             const string tenantCode = "sede-principal-130000003";
             const string expectedPassword = "TestCertPassword!";
 
             var key = HKDF.DeriveKey(
                 HashAlgorithmName.SHA256,
-                Encoding.UTF8.GetBytes(sharedSecret),
+                Encoding.UTF8.GetBytes(legacyStorageKey),
                 32,
                 info: Encoding.UTF8.GetBytes("ecf:certificate-password:v1"));
             var nonce = new byte[AesGcm.NonceByteSizes.MaxSize];
@@ -97,17 +140,26 @@ namespace EcfDgii.Client.UnitTests.Security
             Buffer.BlockCopy(cipherBytes, 0, combined, nonce.Length + tag.Length, cipherBytes.Length);
             var envelope = "enc:v3:" + Convert.ToBase64String(combined);
 
-            var resolver = CreateResolver(new Dictionary<string, string?>
+            var decryptMethod = typeof(TenantSignerResolver).GetMethod("DecryptPassword", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+            var rotatingResolver = CreateResolver(new Dictionary<string, string?>
+            {
+                ["STORAGE_ENCRYPTION_KEY"] = newStorageKey,
+                ["STORAGE_ENCRYPTION_PREVIOUS_KEY"] = legacyStorageKey
+            });
+            var decrypted = (string?)decryptMethod.Invoke(rotatingResolver, new object?[] { envelope, tenantCode });
+            Assert.Equal(expectedPassword, decrypted);
+
+            var collapsedResolver = CreateResolver(new Dictionary<string, string?>
             {
                 ["STORAGE_ENCRYPTION_KEY"] = "",
-                ["JwtSettings:Secret"] = sharedSecret
+                ["JwtSettings:Secret"] = legacyStorageKey
             });
+            var ex = Assert.Throws<TargetInvocationException>(() => decryptMethod.Invoke(collapsedResolver, new object?[] { envelope, tenantCode }));
+            Assert.IsType<CryptographicException>(ex.InnerException);
 
-            var decryptMethod = typeof(TenantSignerResolver).GetMethod("DecryptPassword", BindingFlags.NonPublic | BindingFlags.Instance);
-            Assert.NotNull(decryptMethod);
-
-            var decrypted = (string?)decryptMethod!.Invoke(resolver, new object?[] { envelope, tenantCode });
-            Assert.Equal(expectedPassword, decrypted);
+            var plaintextEx = Assert.Throws<TargetInvocationException>(() => decryptMethod.Invoke(rotatingResolver, new object?[] { "UnprefixedPlainPassword", tenantCode }));
+            Assert.IsType<CryptographicException>(plaintextEx.InnerException);
         }
     }
 }

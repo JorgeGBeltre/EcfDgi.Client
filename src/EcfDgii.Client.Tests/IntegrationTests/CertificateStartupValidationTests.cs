@@ -52,6 +52,7 @@ namespace EcfDgii.Client.IntegrationTests
                 builder.UseSetting("EcfClientOptions:CertificatePassword", certPassword);
                 builder.UseSetting("WorkerSecretKey", "a-real-rotated-worker-secret-1234567890");
                 builder.UseSetting("JwtSettings:Secret", "a-real-jwt-secret-that-is-long-enough-1234567890");
+                builder.UseSetting("STORAGE_ENCRYPTION_KEY", "a-real-storage-encryption-key-distinct-1234567890");
 
                 builder.ConfigureServices(services =>
                 {
