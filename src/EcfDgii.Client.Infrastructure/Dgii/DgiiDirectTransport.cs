@@ -151,9 +151,10 @@ namespace EcfDgii.Client.Infrastructure.Dgii
 
         public async Task<ConsultaResultadoResponse> ConsultarResultadoAsync(string trackId, CancellationToken ct = default)
         {
+            var encodedTrackId = Uri.EscapeDataString(trackId ?? string.Empty);
             using var response = await SendWithReactiveAuthAsync(token =>
             {
-                var request = new HttpRequestMessage(HttpMethod.Get, $"{_config.ConsultaResultadoUrl}/api/consultas/estado?trackid={trackId}");
+                var request = new HttpRequestMessage(HttpMethod.Get, $"{_config.ConsultaResultadoUrl}/api/consultas/estado?trackid={encodedTrackId}");
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 return request;
@@ -165,9 +166,9 @@ namespace EcfDgii.Client.Infrastructure.Dgii
 
         public async Task<ConsultaEstadoResponse> ConsultarEstadoAsync(ConsultaEstadoRequest req, CancellationToken ct = default)
         {
-            var url = $"{_config.ConsultaEstadoUrl}/api/consultas/estado?rncemisor={req.RncEmisor}&ncfelectronico={req.ENcf}";
-            if (!string.IsNullOrEmpty(req.RncComprador)) url += $"&rnccomprador={req.RncComprador}";
-            if (!string.IsNullOrEmpty(req.CodigoSeguridad)) url += $"&codigoseguridad={req.CodigoSeguridad}";
+            var url = $"{_config.ConsultaEstadoUrl}/api/consultas/estado?rncemisor={Uri.EscapeDataString(req.RncEmisor ?? string.Empty)}&ncfelectronico={Uri.EscapeDataString(req.ENcf ?? string.Empty)}";
+            if (!string.IsNullOrEmpty(req.RncComprador)) url += $"&rnccomprador={Uri.EscapeDataString(req.RncComprador)}";
+            if (!string.IsNullOrEmpty(req.CodigoSeguridad)) url += $"&codigoseguridad={Uri.EscapeDataString(req.CodigoSeguridad)}";
 
             using var response = await SendWithReactiveAuthAsync(token =>
             {
@@ -183,9 +184,11 @@ namespace EcfDgii.Client.Infrastructure.Dgii
 
         public async Task<List<TrackIdDetalle>> ConsultarTrackIdsAsync(string rncEmisor, string eNcf, CancellationToken ct = default)
         {
+            var encodedRnc = Uri.EscapeDataString(rncEmisor ?? string.Empty);
+            var encodedEncf = Uri.EscapeDataString(eNcf ?? string.Empty);
             using var response = await SendWithReactiveAuthAsync(token =>
             {
-                var request = new HttpRequestMessage(HttpMethod.Get, $"{_config.ConsultaTrackIdsUrl}/api/trackids/consulta?rncemisor={rncEmisor}&encf={eNcf}");
+                var request = new HttpRequestMessage(HttpMethod.Get, $"{_config.ConsultaTrackIdsUrl}/api/trackids/consulta?rncemisor={encodedRnc}&encf={encodedEncf}");
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 return request;
@@ -197,9 +200,12 @@ namespace EcfDgii.Client.Infrastructure.Dgii
 
         public async Task<RfceConsultaResponse> ConsultarRfceAsync(string rncEmisor, string eNcf, string codigoSeguridad, CancellationToken ct = default)
         {
+            var encodedRnc = Uri.EscapeDataString(rncEmisor ?? string.Empty);
+            var encodedEncf = Uri.EscapeDataString(eNcf ?? string.Empty);
+            var encodedSec = Uri.EscapeDataString(codigoSeguridad ?? string.Empty);
             using var response = await SendWithReactiveAuthAsync(token =>
             {
-                var request = new HttpRequestMessage(HttpMethod.Get, $"{_config.ConsultaRfceUrl}/api/Consultas/Consulta?RNC_Emisor={rncEmisor}&ENCF={eNcf}&Cod_Seguridad_eCF={codigoSeguridad}");
+                var request = new HttpRequestMessage(HttpMethod.Get, $"{_config.ConsultaRfceUrl}/api/Consultas/Consulta?RNC_Emisor={encodedRnc}&ENCF={encodedEncf}&Cod_Seguridad_eCF={encodedSec}");
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 return request;
