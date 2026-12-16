@@ -11,6 +11,7 @@ using EcfDgii.Client.Domain.Interfaces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 
@@ -18,6 +19,7 @@ namespace EcfDgii.Client.Api.Controllers
 {
     [ApiController]
     [Authorize(Policy = "UserOrWorker")]
+    [EnableRateLimiting("fe-receptor")]
     public class EmisorReceptorController : ControllerBase
     {
         private const int MaxSeedXmlBytes = 524_288;
@@ -25,6 +27,24 @@ namespace EcfDgii.Client.Api.Controllers
         private const string SeedCachePrefix = "er:seed:";
         private const string TokenCachePrefix = "er:token:";
         private static readonly object SeedConsumeLock = new();
+        private static readonly TimeZoneInfo DominicanTimeZone = ResolveDominicanTimeZone();
+
+        private static TimeZoneInfo ResolveDominicanTimeZone()
+        {
+            foreach (var id in new[] { "America/Santo_Domingo", "SA Western Standard Time" })
+            {
+                try
+                {
+                    return TimeZoneInfo.FindSystemTimeZoneById(id);
+                }
+                catch
+                {
+                }
+            }
+            return TimeZoneInfo.CreateCustomTimeZone("AST-DO", TimeSpan.FromHours(-4), "Atlantic Standard Time", "AST");
+        }
+
+        private static DateTimeOffset GetDominicanNow() => TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, DominicanTimeZone);
 
         private readonly ITenantSignerResolver _signerResolver;
         private readonly IEcfXmlSigner _defaultSigner;
@@ -104,7 +124,7 @@ namespace EcfDgii.Client.Api.Controllers
                 arecfBuilder.AppendLine($"    <RNCComprador>{System.Security.SecurityElement.Escape(rncComprador)}</RNCComprador>");
                 arecfBuilder.AppendLine($"    <eNCF>{System.Security.SecurityElement.Escape(encf)}</eNCF>");
                 arecfBuilder.AppendLine("    <Estado>0</Estado>");
-                var fechaHora = DateTime.Now.ToString("dd-MM-yyyy HH:mm:ss");
+                var fechaHora = GetDominicanNow().ToString("dd-MM-yyyy HH:mm:ss");
                 arecfBuilder.AppendLine($"    <FechaHoraAcuseRecibo>{fechaHora}</FechaHoraAcuseRecibo>");
                 arecfBuilder.AppendLine("  </DetalleAcusedeRecibo>");
                 arecfBuilder.AppendLine("</ARECF>");
@@ -177,7 +197,7 @@ namespace EcfDgii.Client.Api.Controllers
                     Size = 1
                 });
 
-            var fecha = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:ss.ffffffzzz");
+            var fecha = GetDominicanNow().ToString("yyyy-MM-ddTHH:mm:ss.ffffffzzz");
             var xml = $"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
                       $"<SemillaModel xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">\n" +
                       $"  <valor>{seedVal}</valor>\n" +

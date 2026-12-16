@@ -117,7 +117,7 @@ namespace EcfDgii.Client.Api.Controllers
             _schemaValidator = schemaValidator;
             _ecfClientOptions = ecfClientOptions.Value;
             _signerResolver = signerResolver;
-            _dtoValidator = dtoValidator;
+            _dtoValidator = dtoValidator ?? new EcfDgii.Client.Application.Documents.Validators.CanonicalDocumentDtoValidator();
             _cacheService = cacheService;
             _defaultAmbiente = _ecfClientOptions.Environment switch
             {
@@ -206,8 +206,26 @@ namespace EcfDgii.Client.Api.Controllers
                     {
                         throw new EcfSigningException("El tamaño del certificado digital provisto excede el límite máximo permitido de 2 MB.");
                     }
-                    var cert = X509CertificateLoader.LoadPkcs12(bytes, pwd, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
-                    var loadedSigner = new EcfXmlSigner(cert);
+                    var cert = X509CertificateLoader.LoadPkcs12(bytes, pwd, X509KeyStorageFlags.EphemeralKeySet);
+                    string? verifiedBoundRnc = null;
+                    if (_signerResolver != null && !string.IsNullOrWhiteSpace(rncEmisor))
+                    {
+                        var registeredSigner = await _signerResolver.ResolveSignerAsync(rncEmisor);
+                        if (registeredSigner != null &&
+                            !registeredSigner.UsesFallbackCertificate &&
+                            !string.IsNullOrWhiteSpace(registeredSigner.Thumbprint))
+                        {
+                            if (!string.Equals(cert.Thumbprint, registeredSigner.Thumbprint, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _logger.LogError("Certificado base64 provisto para Tenant {TenantId} no coincide con la huella registrada del RNC {RncEmisor}.", tenantId, rncEmisor);
+                                cert.Dispose();
+                                throw new EcfSigningException($"El certificado provisto para el tenant '{tenantId}' no coincide con el certificado registrado del RNC emisor '{rncEmisor}'.");
+                            }
+                            verifiedBoundRnc = rncEmisor;
+                        }
+                    }
+
+                    var loadedSigner = new EcfXmlSigner(cert, verifiedBoundRnc);
                     if (!string.IsNullOrWhiteSpace(rncEmisor) && !loadedSigner.ValidateCertificateSn(rncEmisor))
                     {
                         _logger.LogError("Certificado base64 provisto para Tenant {TenantId} no corresponde al RNC emisor {RncEmisor}.", tenantId, rncEmisor);
@@ -641,37 +659,9 @@ namespace EcfDgii.Client.Api.Controllers
                 }
             }
 
-            var tenantClaim = User.FindFirst("tenant_id")?.Value;
-            var clientType = User.FindFirst("client_type")?.Value;
-            var allowedRncsClaim = User.FindFirst("allowed_rncs")?.Value;
-
-            if (!string.IsNullOrWhiteSpace(tenantClaim) && tenantClaim != "default-tenant")
+            if (!TryAuthorizeTenantScope(dto.TenantId, dto.Header?.RncEmisor, out var tenantId))
             {
-                if (Request.Headers.TryGetValue("X-Tenant-Id", out var hHeader) && !string.IsNullOrWhiteSpace(hHeader) && !string.Equals(hHeader.ToString().Trim(), tenantClaim, StringComparison.OrdinalIgnoreCase))
-                {
-                    return Forbid();
-                }
-                if (!string.IsNullOrWhiteSpace(dto.TenantId) && !string.Equals(dto.TenantId.Trim(), tenantClaim, StringComparison.OrdinalIgnoreCase))
-                {
-                    return Forbid();
-                }
-            }
-
-            var tenantId = (!string.IsNullOrWhiteSpace(tenantClaim) && tenantClaim != "default-tenant")
-                ? tenantClaim
-                : (HttpContext.Items["TenantId"]?.ToString()
-                   ?? (Request.Headers.TryGetValue("X-Tenant-Id", out var hTenant) ? hTenant.ToString() : null)
-                   ?? dto.TenantId
-                   ?? "default-tenant");
-
-            if (clientType == "worker" && !string.IsNullOrWhiteSpace(allowedRncsClaim) && allowedRncsClaim != "*")
-            {
-                var allowedList = allowedRncsClaim.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                var effectiveCheckRnc = !string.IsNullOrWhiteSpace(dto.Header?.RncEmisor) ? dto.Header.RncEmisor : _emisorRnc;
-                if (!allowedList.Contains(effectiveCheckRnc, StringComparer.OrdinalIgnoreCase))
-                {
-                    return Forbid();
-                }
+                return Forbid();
             }
 
             var rawEnv = Request.Headers.TryGetValue("X-Environment", out var hEnv) ? hEnv.ToString() : dto.Environment;
@@ -1093,10 +1083,7 @@ namespace EcfDgii.Client.Api.Controllers
 
             if (existingDoc.State == "RejectedByDgii")
             {
-                var tenantId = HttpContext.Items["TenantId"]?.ToString()
-                    ?? (Request.Headers.TryGetValue("X-Tenant-Id", out var hTenant) ? hTenant.ToString() : null)
-                    ?? dto.TenantId
-                    ?? existingDoc.TenantId;
+                var tenantId = existingDoc.TenantId;
 
                 var rawEnv = Request.Headers.TryGetValue("X-Environment", out var hEnv) ? hEnv.ToString() : dto.Environment;
                 var effectiveAmbiente = ambiente ?? ResolveAmbienteEnum(rawEnv);
@@ -1577,15 +1564,119 @@ namespace EcfDgii.Client.Api.Controllers
                 .ThenByDescending(d => d.CreatedAt);
         }
 
+        private bool TryAuthorizeTenantScope(string? dtoTenantId, string? dtoRncEmisor, out string resolvedTenantId)
+        {
+            var isAuthenticated = User?.Identity?.IsAuthenticated == true;
+            var clientType = User?.FindFirst("client_type")?.Value;
+            var tenantClaim = User?.FindFirst("tenant_id")?.Value;
+            var allowedRncsClaim = User?.FindFirst("allowed_rncs")?.Value;
+            var headerTenant = (Request?.Headers != null && Request.Headers.TryGetValue("X-Tenant-Id", out var h) && !string.IsNullOrWhiteSpace(h))
+                ? h.ToString().Trim()
+                : null;
+
+            if (isAuthenticated && !string.Equals(clientType, "worker", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(tenantClaim) && !string.Equals(tenantClaim.Trim(), "default-tenant", StringComparison.OrdinalIgnoreCase))
+                {
+                    var claimTenant = tenantClaim.Trim();
+                    if (headerTenant != null && !string.Equals(headerTenant, claimTenant, StringComparison.OrdinalIgnoreCase))
+                    {
+                        resolvedTenantId = string.Empty;
+                        return false;
+                    }
+                    if (!string.IsNullOrWhiteSpace(dtoTenantId) && !string.Equals(dtoTenantId.Trim(), claimTenant, StringComparison.OrdinalIgnoreCase))
+                    {
+                        resolvedTenantId = string.Empty;
+                        return false;
+                    }
+                    resolvedTenantId = claimTenant;
+                    return true;
+                }
+
+                if (headerTenant != null && !string.Equals(headerTenant, "default-tenant", StringComparison.OrdinalIgnoreCase))
+                {
+                    resolvedTenantId = string.Empty;
+                    return false;
+                }
+                if (!string.IsNullOrWhiteSpace(dtoTenantId) && !string.Equals(dtoTenantId.Trim(), "default-tenant", StringComparison.OrdinalIgnoreCase))
+                {
+                    resolvedTenantId = string.Empty;
+                    return false;
+                }
+                if (!string.IsNullOrWhiteSpace(dtoRncEmisor) && !string.IsNullOrWhiteSpace(_emisorRnc))
+                {
+                    var reqDigits = System.Text.RegularExpressions.Regex.Replace(dtoRncEmisor, @"[^\d]", "");
+                    var defaultDigits = System.Text.RegularExpressions.Regex.Replace(_emisorRnc, @"[^\d]", "");
+                    if (!string.IsNullOrEmpty(reqDigits) && !string.IsNullOrEmpty(defaultDigits) && !string.Equals(reqDigits, defaultDigits, StringComparison.Ordinal))
+                    {
+                        resolvedTenantId = string.Empty;
+                        return false;
+                    }
+                }
+                resolvedTenantId = "default-tenant";
+                return true;
+            }
+
+            resolvedTenantId = (!string.IsNullOrWhiteSpace(tenantClaim) && !string.Equals(tenantClaim.Trim(), "default-tenant", StringComparison.OrdinalIgnoreCase))
+                ? tenantClaim.Trim()
+                : (HttpContext?.Items["TenantId"]?.ToString()
+                   ?? headerTenant
+                   ?? (!string.IsNullOrWhiteSpace(dtoTenantId) ? dtoTenantId.Trim() : null)
+                   ?? "default-tenant");
+
+            if (string.Equals(clientType, "worker", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(allowedRncsClaim) &&
+                allowedRncsClaim != "*")
+            {
+                var allowedList = allowedRncsClaim
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(x => System.Text.RegularExpressions.Regex.Replace(x, @"[^\d]", ""))
+                    .Where(x => !string.IsNullOrEmpty(x))
+                    .ToHashSet(StringComparer.Ordinal);
+
+                var effectiveCheckRnc = !string.IsNullOrWhiteSpace(dtoRncEmisor)
+                    ? System.Text.RegularExpressions.Regex.Replace(dtoRncEmisor, @"[^\d]", "")
+                    : string.Empty;
+
+                if (!string.IsNullOrEmpty(effectiveCheckRnc) && !allowedList.Contains(effectiveCheckRnc))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private bool IsWorkerAuthorizedForDocumentRnc(string? docRncEmisor)
+        {
+            var clientType = User?.FindFirst("client_type")?.Value;
+            var allowedRncsClaim = User?.FindFirst("allowed_rncs")?.Value;
+            if (!string.Equals(clientType, "worker", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(allowedRncsClaim) ||
+                allowedRncsClaim == "*")
+            {
+                return true;
+            }
+
+            if (string.IsNullOrWhiteSpace(docRncEmisor))
+            {
+                return true;
+            }
+
+            var docDigits = System.Text.RegularExpressions.Regex.Replace(docRncEmisor, @"[^\d]", "");
+            return allowedRncsClaim
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(x => System.Text.RegularExpressions.Regex.Replace(x, @"[^\d]", ""))
+                .Contains(docDigits, StringComparer.Ordinal);
+        }
+
         [HttpGet("by-source/{txnId}")]
         public async Task<IActionResult> GetBySourceTxnId(string txnId, [FromQuery] string? environment = null)
         {
-            var tenantClaim = User?.FindFirst("tenant_id")?.Value;
-            var tenantId = (!string.IsNullOrWhiteSpace(tenantClaim) && tenantClaim != "default-tenant")
-                ? tenantClaim
-                : (HttpContext?.Items["TenantId"]?.ToString()
-                   ?? (Request?.Headers != null && Request.Headers.TryGetValue("X-Tenant-Id", out var h) ? h.ToString() : null)
-                   ?? "default-tenant");
+            if (!TryAuthorizeTenantScope(null, null, out var tenantId))
+            {
+                return Forbid();
+            }
 
             var rawEnv = !string.IsNullOrWhiteSpace(environment)
                 ? environment
@@ -1694,6 +1785,11 @@ namespace EcfDgii.Client.Api.Controllers
                 return NotFound(new { error = $"Document with source TxnId '{txnId}' not found." });
             }
 
+            if (!IsWorkerAuthorizedForDocumentRnc(doc.RncEmisor))
+            {
+                return Forbid();
+            }
+
             var liveState = doc.State;
             var liveDgiiResponse = doc.DgiiResponseXml;
             var nowUtc = _clock.UtcNow.UtcDateTime;
@@ -1749,12 +1845,10 @@ namespace EcfDgii.Client.Api.Controllers
         [HttpPost("by-source/{txnId}/reconcile")]
         public async Task<IActionResult> ReconcileBySourceTxnId(string txnId, [FromQuery] string? environment = null)
         {
-            var tenantClaim = User?.FindFirst("tenant_id")?.Value;
-            var tenantId = (!string.IsNullOrWhiteSpace(tenantClaim) && tenantClaim != "default-tenant")
-                ? tenantClaim
-                : (HttpContext?.Items["TenantId"]?.ToString()
-                   ?? (Request?.Headers != null && Request.Headers.TryGetValue("X-Tenant-Id", out var h) ? h.ToString() : null)
-                   ?? "default-tenant");
+            if (!TryAuthorizeTenantScope(null, null, out var tenantId))
+            {
+                return Forbid();
+            }
 
             var rawEnv = !string.IsNullOrWhiteSpace(environment)
                 ? environment
@@ -1798,6 +1892,11 @@ namespace EcfDgii.Client.Api.Controllers
             if (doc == null)
             {
                 return NotFound(new { error = $"Document with source TxnId '{txnId}' not found." });
+            }
+
+            if (!IsWorkerAuthorizedForDocumentRnc(doc.RncEmisor))
+            {
+                return Forbid();
             }
 
             if (doc.State == "Signed" && !string.IsNullOrWhiteSpace(doc.TrackId))
@@ -2088,12 +2187,10 @@ namespace EcfDgii.Client.Api.Controllers
         [HttpGet("by-source/{txnId}/xml")]
         public async Task<IActionResult> GetXmlBySourceTxnId(string txnId, [FromQuery] string? environment = null)
         {
-            var tenantClaim = User?.FindFirst("tenant_id")?.Value;
-            var tenantId = (!string.IsNullOrWhiteSpace(tenantClaim) && tenantClaim != "default-tenant")
-                ? tenantClaim
-                : (HttpContext?.Items["TenantId"]?.ToString()
-                   ?? (Request?.Headers != null && Request.Headers.TryGetValue("X-Tenant-Id", out var h) ? h.ToString() : null)
-                   ?? "default-tenant");
+            if (!TryAuthorizeTenantScope(null, null, out var tenantId))
+            {
+                return Forbid();
+            }
 
             var rawEnv = !string.IsNullOrWhiteSpace(environment)
                 ? environment
@@ -2142,6 +2239,11 @@ namespace EcfDgii.Client.Api.Controllers
                 return NotFound(new { error = $"Document with source TxnId '{txnId}' not found or has no XML." });
             }
 
+            if (!IsWorkerAuthorizedForDocumentRnc(doc.RncEmisor))
+            {
+                return Forbid();
+            }
+
             var fileName = $"{doc.RncEmisor}-{doc.ENcf}.xml";
             var xmlToReturn = !string.IsNullOrWhiteSpace(doc.SignedRfceContent) ? doc.SignedRfceContent : doc.SignedXmlContent!;
             return File(Encoding.UTF8.GetBytes(xmlToReturn), "application/xml", fileName);
@@ -2150,12 +2252,10 @@ namespace EcfDgii.Client.Api.Controllers
         [HttpGet("{id:guid}/xml")]
         public async Task<IActionResult> GetXmlById(Guid id)
         {
-            var tenantClaim = User.FindFirst("tenant_id")?.Value;
-            var tenantId = (!string.IsNullOrWhiteSpace(tenantClaim) && tenantClaim != "default-tenant")
-                ? tenantClaim
-                : (HttpContext.Items["TenantId"]?.ToString()
-                   ?? (Request.Headers.TryGetValue("X-Tenant-Id", out var h) ? h.ToString() : null)
-                   ?? "default-tenant");
+            if (!TryAuthorizeTenantScope(null, null, out var tenantId))
+            {
+                return Forbid();
+            }
 
             var doc = await _db.EcfDocuments
                 .FirstOrDefaultAsync(d => d.TenantId == tenantId && d.Id == id);
@@ -2163,6 +2263,11 @@ namespace EcfDgii.Client.Api.Controllers
             if (doc == null || (string.IsNullOrWhiteSpace(doc.SignedXmlContent) && string.IsNullOrWhiteSpace(doc.SignedRfceContent)))
             {
                 return NotFound(new { error = $"Document '{id}' not found or has no XML." });
+            }
+
+            if (!IsWorkerAuthorizedForDocumentRnc(doc.RncEmisor))
+            {
+                return Forbid();
             }
 
             var fileName = $"{doc.RncEmisor}-{doc.ENcf}.xml";

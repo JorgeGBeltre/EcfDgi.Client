@@ -44,39 +44,52 @@ namespace EcfDgii.Client.Infrastructure.Security
         private const string PrefixV1 = "enc:v1:";
         private const string PrefixV2 = "enc:v2:";
         private const string PrefixV3 = "enc:v3:";
+        private const string PrefixV4 = "enc:v4:";
 
-        private static byte[] GetAssociatedData(string? tenantId)
+        private static byte[] GetAssociatedData(string? tenantId, string versionTag)
         {
             var tenantTag = string.IsNullOrWhiteSpace(tenantId) ? "default" : tenantId.Trim().ToLowerInvariant();
-            return System.Text.Encoding.UTF8.GetBytes($"tenant:{tenantTag}|field:CertificatePassword|v3");
+            return System.Text.Encoding.UTF8.GetBytes($"tenant:{tenantTag}|field:CertificatePassword|{versionTag}");
         }
 
-        private string GetSecret()
+        private System.Collections.Generic.List<string> GetCandidateStorageSecrets()
         {
-            string?[] candidates =
+            var secrets = new System.Collections.Generic.List<string>(2);
+            var primary = _configuration?["STORAGE_ENCRYPTION_KEY"] ?? _configuration?["StorageEncryption:Key"];
+            if (!string.IsNullOrWhiteSpace(primary))
             {
-                _configuration?["STORAGE_ENCRYPTION_KEY"],
-                _configuration?["Jwt:SecretKey"],
-                _configuration?["JWT_SECRET"],
-                _configuration?["JwtSettings:Secret"],
-                _configuration?["WORKER_SECRET_KEY"],
-                _configuration?["WorkerSecretKey"]
-            };
+                secrets.Add(primary.Trim());
+            }
 
-            foreach (var candidate in candidates)
+            var previous = _configuration?["STORAGE_ENCRYPTION_PREVIOUS_KEY"] ?? _configuration?["StorageEncryption:PreviousKey"];
+            if (!string.IsNullOrWhiteSpace(previous))
             {
-                if (!string.IsNullOrWhiteSpace(candidate))
+                var trimmedPrev = previous.Trim();
+                if (!secrets.Contains(trimmedPrev, StringComparer.Ordinal))
                 {
-                    return candidate;
+                    secrets.Add(trimmedPrev);
                 }
             }
 
-            return "DevStorageKeyOnlyForLocalUnitTesting2026AtLeast32Bytes!";
+            if (secrets.Count == 0)
+            {
+                throw new System.Security.Cryptography.CryptographicException("STORAGE_ENCRYPTION_KEY must be configured explicitly and cannot fall back to JWT or worker secrets.");
+            }
+
+            return secrets;
         }
 
-        private byte[] DeriveKeyV2()
+        private static byte[] DeriveKeyV4(string secret)
         {
-            var secret = GetSecret();
+            return System.Security.Cryptography.HKDF.DeriveKey(
+                System.Security.Cryptography.HashAlgorithmName.SHA256,
+                System.Text.Encoding.UTF8.GetBytes(secret),
+                32,
+                info: System.Text.Encoding.UTF8.GetBytes("ecf:certificate-password:v4"));
+        }
+
+        private static byte[] DeriveKeyV2(string secret)
+        {
             return System.Security.Cryptography.HKDF.DeriveKey(
                 System.Security.Cryptography.HashAlgorithmName.SHA256,
                 System.Text.Encoding.UTF8.GetBytes(secret),
@@ -84,9 +97,8 @@ namespace EcfDgii.Client.Infrastructure.Security
                 info: System.Text.Encoding.UTF8.GetBytes("ecf:certificate-password:v1"));
         }
 
-        private byte[] DeriveKeyV1()
+        private static byte[] DeriveKeyV1(string secret)
         {
-            var secret = GetSecret();
             using var sha256 = System.Security.Cryptography.SHA256.Create();
             return sha256.ComputeHash(System.Text.Encoding.UTF8.GetBytes(secret));
         }
@@ -95,55 +107,75 @@ namespace EcfDgii.Client.Infrastructure.Security
         {
             if (string.IsNullOrEmpty(cipherTextOrPlain)) return string.Empty;
 
-            bool isV3 = cipherTextOrPlain.StartsWith(PrefixV3);
-            bool isV2 = cipherTextOrPlain.StartsWith(PrefixV2);
-            bool isV1 = cipherTextOrPlain.StartsWith(PrefixV1);
+            bool isV4 = cipherTextOrPlain.StartsWith(PrefixV4, StringComparison.Ordinal);
+            bool isV3 = !isV4 && cipherTextOrPlain.StartsWith(PrefixV3, StringComparison.Ordinal);
+            bool isV2 = !isV4 && !isV3 && cipherTextOrPlain.StartsWith(PrefixV2, StringComparison.Ordinal);
+            bool isV1 = !isV4 && !isV3 && !isV2 && cipherTextOrPlain.StartsWith(PrefixV1, StringComparison.Ordinal);
 
-            if (!isV3 && !isV2 && !isV1)
+            if (!isV4 && !isV3 && !isV2 && !isV1)
             {
-                return cipherTextOrPlain;
+                throw new System.Security.Cryptography.CryptographicException("Certificate password is not encrypted with a recognized envelope version.");
             }
 
+            var prefixLen = isV4 ? PrefixV4.Length : (isV3 ? PrefixV3.Length : (isV2 ? PrefixV2.Length : PrefixV1.Length));
+            byte[] combined;
             try
             {
-                var prefixLen = isV3 ? PrefixV3.Length : (isV2 ? PrefixV2.Length : PrefixV1.Length);
-                var rawBase64 = cipherTextOrPlain.Substring(prefixLen);
-                var combined = Convert.FromBase64String(rawBase64);
-
-                var nonceSize = System.Security.Cryptography.AesGcm.NonceByteSizes.MaxSize;
-                var tagSize = System.Security.Cryptography.AesGcm.TagByteSizes.MaxSize;
-                var cipherLength = combined.Length - nonceSize - tagSize;
-                if (cipherLength < 0) return cipherTextOrPlain;
-
-                var nonce = new byte[nonceSize];
-                var tag = new byte[tagSize];
-                var cipherBytes = new byte[cipherLength];
-
-                Buffer.BlockCopy(combined, 0, nonce, 0, nonceSize);
-                Buffer.BlockCopy(combined, nonceSize, tag, 0, tagSize);
-                Buffer.BlockCopy(combined, nonceSize + tagSize, cipherBytes, 0, cipherLength);
-
-                var plainBytes = new byte[cipherLength];
-                var key = (isV3 || isV2) ? DeriveKeyV2() : DeriveKeyV1();
-
-                using var aesGcm = new System.Security.Cryptography.AesGcm(key, tagSize);
-                if (isV3)
-                {
-                    var associatedData = GetAssociatedData(tenantCode);
-                    aesGcm.Decrypt(nonce, cipherBytes, tag, plainBytes, associatedData);
-                }
-                else
-                {
-                    aesGcm.Decrypt(nonce, cipherBytes, tag, plainBytes);
-                }
-
-                return System.Text.Encoding.UTF8.GetString(plainBytes);
+                combined = Convert.FromBase64String(cipherTextOrPlain.Substring(prefixLen));
             }
-            catch (Exception ex)
+            catch (FormatException ex)
             {
-                _logger.LogWarning(ex, "Failed to decrypt certificate password for tenant {TenantCode}", tenantCode);
-                return cipherTextOrPlain;
+                throw new System.Security.Cryptography.CryptographicException("Malformed base64 in encrypted certificate password envelope.", ex);
             }
+
+            var nonceSize = System.Security.Cryptography.AesGcm.NonceByteSizes.MaxSize;
+            var tagSize = System.Security.Cryptography.AesGcm.TagByteSizes.MaxSize;
+            var cipherLength = combined.Length - nonceSize - tagSize;
+            if (cipherLength < 0)
+            {
+                throw new System.Security.Cryptography.CryptographicException("Encrypted certificate password envelope is truncated.");
+            }
+
+            var nonce = new byte[nonceSize];
+            var tag = new byte[tagSize];
+            var cipherBytes = new byte[cipherLength];
+
+            Buffer.BlockCopy(combined, 0, nonce, 0, nonceSize);
+            Buffer.BlockCopy(combined, nonceSize, tag, 0, tagSize);
+            Buffer.BlockCopy(combined, nonceSize + tagSize, cipherBytes, 0, cipherLength);
+
+            var candidateSecrets = GetCandidateStorageSecrets();
+            Exception? lastError = null;
+            foreach (var secret in candidateSecrets)
+            {
+                try
+                {
+                    var plainBytes = new byte[cipherLength];
+                    var key = isV4 ? DeriveKeyV4(secret) : ((isV3 || isV2) ? DeriveKeyV2(secret) : DeriveKeyV1(secret));
+                    using var aesGcm = new System.Security.Cryptography.AesGcm(key, tagSize);
+                    if (isV4)
+                    {
+                        aesGcm.Decrypt(nonce, cipherBytes, tag, plainBytes, GetAssociatedData(tenantCode, "v4"));
+                    }
+                    else if (isV3)
+                    {
+                        aesGcm.Decrypt(nonce, cipherBytes, tag, plainBytes, GetAssociatedData(tenantCode, "v3"));
+                    }
+                    else
+                    {
+                        aesGcm.Decrypt(nonce, cipherBytes, tag, plainBytes);
+                    }
+
+                    return System.Text.Encoding.UTF8.GetString(plainBytes);
+                }
+                catch (System.Security.Cryptography.CryptographicException ex)
+                {
+                    lastError = ex;
+                }
+            }
+
+            _logger.LogError(lastError, "Failed to decrypt certificate password for tenant {TenantCode}", tenantCode);
+            throw new System.Security.Cryptography.CryptographicException("Unable to decrypt certificate password with configured storage encryption key(s).", lastError);
         }
 
         public async Task<IEcfXmlSigner> ResolveSignerAsync(string? rnc, CancellationToken ct = default)
@@ -215,7 +247,7 @@ namespace EcfDgii.Client.Infrastructure.Security
 
                                 try
                                 {
-                                    var cert = X509CertificateLoader.LoadPkcs12(rawData, password, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+                                    var cert = X509CertificateLoader.LoadPkcs12(rawData, password, X509KeyStorageFlags.EphemeralKeySet);
                                     var now = DateTime.UtcNow;
                                     if (cert.NotBefore > now || cert.NotAfter < now)
                                     {
@@ -224,7 +256,7 @@ namespace EcfDgii.Client.Infrastructure.Security
                                         throw new EcfSigningException($"El certificado digital para el tenant {code} (RNC {cleanRnc}) ha expirado o aún no es válido.");
                                     }
 
-                                    var signer = new EcfXmlSigner(cert);
+                                    var signer = new EcfXmlSigner(cert, cleanRnc);
                                     if (!signer.ValidateCertificateSn(cleanRnc))
                                     {
                                         _logger.LogError("El certificado para Tenant {Code} no contiene el RNC {Rnc} correspondiente.", code, cleanRnc);
@@ -247,7 +279,7 @@ namespace EcfDgii.Client.Infrastructure.Security
                                 catch (Exception ex)
                                 {
                                     _logger.LogError(ex, "Fallo al instanciar certificado digital para Tenant {Code} (RNC {Rnc}) desde BD.", code, cleanRnc);
-                                    throw new EcfSigningException($"No se pudo cargar el certificado digital para el RNC {cleanRnc}: {ex.Message}", ex);
+                                    throw new EcfSigningException($"No se pudo cargar el certificado digital para el RNC {cleanRnc}.");
                                 }
                             }
                         }
@@ -275,7 +307,7 @@ namespace EcfDgii.Client.Infrastructure.Security
                                 var diskPassword = _configuration["EcfClientOptions:CertificatePassword"]
                                     ?? _configuration["CERTIFICATE_PASSWORD"]
                                     ?? string.Empty;
-                                var signer = new EcfXmlSigner(pfxByRnc, diskPassword);
+                                var signer = new EcfXmlSigner(pfxByRnc, diskPassword, cleanRnc);
                                 if (!signer.ValidateCertificateSn(cleanRnc))
                                 {
                                     signer.Dispose();

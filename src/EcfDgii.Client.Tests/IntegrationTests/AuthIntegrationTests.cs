@@ -209,5 +209,39 @@ namespace EcfDgii.Client.IntegrationTests
             Assert.Contains("<ARECF>", arecfXml);
             Assert.Contains("<Signature", arecfXml);
         }
+
+        [Fact]
+        public async Task Login_RepeatedFailedAttempts_LocksOutAccountEvenWithValidPassword()
+        {
+            var username = $"lock_{Guid.NewGuid():N}"[..13];
+            var email = $"{username}@test.com";
+            var password = $"P@ss_{Guid.NewGuid():N}123!";
+            using var regReq = new HttpRequestMessage(HttpMethod.Post, "api/auth/register")
+            {
+                Content = JsonContent.Create(new RegisterUserCommand(username, email, password))
+            };
+            regReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", CreateJwtForRole("Admin"));
+            (await _client.SendAsync(regReq)).EnsureSuccessStatusCode();
+
+            for (int i = 0; i < 5; i++)
+            {
+                var badResp = await _client.PostAsJsonAsync("api/auth/login", new LoginUserCommand(username, "WrongPass123!"));
+                Assert.Equal(HttpStatusCode.Unauthorized, badResp.StatusCode);
+            }
+
+            var lockedResp = await _client.PostAsJsonAsync("api/auth/login", new LoginUserCommand(username, password));
+            Assert.Equal(HttpStatusCode.Unauthorized, lockedResp.StatusCode);
+        }
+
+        [Fact]
+        public async Task NoTenantClaimJwt_WithCrossTenantHeader_Returns403Forbidden()
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, "api/documents/by-source/txn-cross-tenant");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", CreateJwtForRole("Admin"));
+            req.Headers.Add("X-Tenant-Id", "other-company-tenant");
+
+            var resp = await _client.SendAsync(req);
+            Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+        }
     }
 }

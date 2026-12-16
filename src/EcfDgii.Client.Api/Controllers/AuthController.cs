@@ -1,6 +1,7 @@
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using EcfDgii.Client.Application.Auth.Commands.Login;
 using EcfDgii.Client.Application.Auth.Commands.Register;
 using EcfDgii.Client.Application.Auth.Common;
@@ -24,6 +25,7 @@ namespace EcfDgii.Client.Api.Controllers
         }
 
         [AllowAnonymous]
+        [EnableRateLimiting("auth-login")]
         [HttpPost("login")]
         public async Task<ActionResult<AuthResponseDto>> Login(LoginUserCommand command)
         {

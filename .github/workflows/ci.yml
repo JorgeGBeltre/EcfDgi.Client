@@ -4,13 +4,15 @@ on:
   push:
     branches:
       - develop
+      - main
   pull_request:
     branches:
       - develop
+      - main
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -18,22 +20,22 @@ jobs:
 
     steps:
       - name: Clonar repositorio
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Configurar entorno .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
 
-      - name: Restaurar dependencias
-        run: dotnet restore EcfDgii.Client.slnx
+      - name: Restaurar dependencias en modo bloqueado
+        run: dotnet restore EcfDgii.Client.slnx --locked-mode
 
       - name: Escaneo de vulnerabilidades en dependencias NuGet
         run: |
           VULN_OUTPUT=$(dotnet list EcfDgii.Client.slnx package --vulnerable --include-transitive)
           echo "$VULN_OUTPUT"
-          if echo "$VULN_OUTPUT" | grep -qiE "has the following vulnerable packages|Critical|High"; then
-            echo "ERROR: High or Critical NuGet package vulnerabilities detected."
+          if echo "$VULN_OUTPUT" | grep -qE "has the following vulnerable packages|^[[:space:]]*>[[:space:]]+[^[:space:]]+.*[[:space:]]+(Critical|High|Moderate|Low)([[:space:]]+|$)|warning NU190[1-4]:"; then
+            echo "ERROR: NuGet package vulnerabilities detected."
             exit 1
           fi
 
@@ -43,55 +45,33 @@ jobs:
       - name: Ejecutar pruebas unitarias con cobertura
         run: dotnet test EcfDgii.Client.slnx -c Release --no-build --verbosity normal --collect:"XPlat Code Coverage"
 
-  merge-to-main:
-    needs: test
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Clonar repositorio
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          fetch-depth: 0
-
-      - name: Fusionar develop en main y hacer push
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin main
-          git checkout main
-          git pull origin main
-          git merge origin/develop --no-edit -m "Auto-merge develop to main"
-          git push origin main
-
   deploy-to-hostinger:
-    needs: merge-to-main
-    if: github.event_name != 'pull_request'
+    needs: test
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    environment: production
 
     steps:
       - name: Clonar repositorio de main
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
 
       - name: Configurar entorno .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
 
       - name: Publicar API EcfDgi.Client
         run: |
-          dotnet publish src/EcfDgii.Client.Api/EcfDgii.Client.Api.csproj -c Release -o ./publish /p:UseAppHost=false
+          dotnet restore src/EcfDgii.Client.Api/EcfDgii.Client.Api.csproj --locked-mode
+          dotnet publish src/EcfDgii.Client.Api/EcfDgii.Client.Api.csproj -c Release --no-restore -o ./publish /p:UseAppHost=false
           rm -f publish/appsettings*.json
 
       - name: Preparar Dockerfile para Runtime
         run: |
           cat > publish/Dockerfile <<'EOF'
-          FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine
+          FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine@sha256:9dd98219c969bce690111b002347724bbcb903c4604ec3bd09b452ed640b816a
           WORKDIR /app
           RUN apk add --no-cache icu-libs tzdata && \
               mkdir -p /app/certificates && \
@@ -105,26 +85,27 @@ jobs:
               TZ=America/Santo_Domingo
           USER appuser
           HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-            CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health
+            CMD wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1
           ENTRYPOINT ["dotnet", "EcfDgii.Client.Api.dll"]
           EOF
           echo "Contenido generado en publish:"
           ls -la publish
 
       - name: Copiar artefactos al servidor VPS
-        uses: appleboy/scp-action@v0.1.7
+        uses: appleboy/scp-action@917f8b81dfc1ccd331fef9e2d61bdc6c8be94634 # v0.1.7
         with:
           host: ${{ secrets.HOSTINGER_SERVER }}
           username: ${{ secrets.HOSTINGER_USERNAME }}
           key: ${{ secrets.HOSTINGER_SSH_KEY }}
           port: ${{ secrets.HOSTINGER_SSH_PORT || 22 }}
+          fingerprint: ${{ secrets.HOSTINGER_SSH_FINGERPRINT }}
           source: "publish/*"
           target: "/var/www/ecf-dgii-client/"
           strip_components: 1
           overwrite: true
 
       - name: Desplegar contenedor Docker vía SSH
-        uses: appleboy/ssh-action@v1.2.0
+        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17 # v1.2.0
         env:
           ASPNETCORE_ENVIRONMENT: Production
           DOTNET_ENVIRONMENT: Production
@@ -137,7 +118,10 @@ jobs:
           AMBIENTE: ${{ vars.DGII_AMBIENTE || secrets.DGII_AMBIENTE || 'Produccion' }}
           TRAEFIK_HOST: ${{ vars.TRAEFIK_HOST || secrets.TRAEFIK_HOST }}
           WORKER_SECRET_KEY: ${{ secrets.WORKER_SECRET_KEY }}
+          WORKER_ALLOWED_RNCS: ${{ vars.WORKER_ALLOWED_RNCS || secrets.WORKER_ALLOWED_RNCS }}
           JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          STORAGE_ENCRYPTION_KEY: ${{ secrets.STORAGE_ENCRYPTION_KEY }}
+          STORAGE_ENCRYPTION_PREVIOUS_KEY: ${{ secrets.STORAGE_ENCRYPTION_PREVIOUS_KEY }}
           CERT_PASSWORD: ${{ secrets.DGII_CERTIFICATE_PASSWORD }}
           DEPLOY_SHA: ${{ github.sha }}
         with:
@@ -145,9 +129,10 @@ jobs:
           username: ${{ secrets.HOSTINGER_USERNAME }}
           key: ${{ secrets.HOSTINGER_SSH_KEY }}
           port: ${{ secrets.HOSTINGER_SSH_PORT || 22 }}
+          fingerprint: ${{ secrets.HOSTINGER_SSH_FINGERPRINT }}
           timeout: 120s
           command_timeout: 10m
-          envs: ASPNETCORE_ENVIRONMENT,DOTNET_ENVIRONMENT,ASPNETCORE_URLS,POSTGRES_DB,POSTGRES_USER,POSTGRES_PASSWORD,REDIS_PASSWORD,RNC_EMISOR,AMBIENTE,TRAEFIK_HOST,WORKER_SECRET_KEY,JWT_SECRET,CERT_PASSWORD,DEPLOY_SHA
+          envs: ASPNETCORE_ENVIRONMENT,DOTNET_ENVIRONMENT,ASPNETCORE_URLS,POSTGRES_DB,POSTGRES_USER,POSTGRES_PASSWORD,REDIS_PASSWORD,RNC_EMISOR,AMBIENTE,TRAEFIK_HOST,WORKER_SECRET_KEY,WORKER_ALLOWED_RNCS,JWT_SECRET,STORAGE_ENCRYPTION_KEY,STORAGE_ENCRYPTION_PREVIOUS_KEY,CERT_PASSWORD,DEPLOY_SHA
           script: |
             set -e
 
@@ -155,29 +140,143 @@ jobs:
             CONTAINER_NAME="ecf_dgii_api"
             IMAGE_NAME="ecf-dgii-api:${DEPLOY_SHA:-latest}"
             ENV_FILE="$DEPLOY_PATH/.env"
+            SECRET_VAULT="/var/www/.ecf-secrets"
+            REDIS_CONF="$SECRET_VAULT/redis.conf"
 
             cd "$DEPLOY_PATH"
+            umask 077
+            mkdir -p "$SECRET_VAULT"
+            chmod 700 "$SECRET_VAULT"
 
-            if [ -z "${WORKER_SECRET_KEY}" ] && [ -f "$ENV_FILE" ]; then
-              WORKER_SECRET_KEY=$(grep -E '^(WORKER_SECRET_KEY|WorkerSecretKey)=' "$ENV_FILE" | head -n 1 | cut -d '=' -f2- || true)
-            fi
-            if [ -z "${JWT_SECRET}" ] && [ -f "$ENV_FILE" ]; then
-              JWT_SECRET=$(grep -E '^(JwtSettings__Secret|JWT_SECRET)=' "$ENV_FILE" | head -n 1 | cut -d '=' -f2- || true)
-            fi
+            gen_random_hex() {
+              BYTES="${1:-32}"
+              openssl rand -hex "$BYTES" 2>/dev/null || (head -c 1024 /dev/urandom | LC_ALL=C tr -dc 'a-f0-9' | head -c $((BYTES * 2)))
+            }
+
             if [ -z "${CERT_PASSWORD}" ] && [ -f "$ENV_FILE" ]; then
-              CERT_PASSWORD=$(grep -E '^(EcfClientOptions__CertificatePassword|CERT_PASSWORD)=' "$ENV_FILE" | head -n 1 | cut -d '=' -f2- || true)
+              CERT_PASSWORD=$(grep -E '^(EcfClientOptions__CertificatePassword|CERT_PASSWORD)=' "$ENV_FILE" | head -n 1 | cut -d '=' -f2- | tr -d '\r\n' || true)
             fi
             if [ -z "${RNC_EMISOR}" ] && [ -f "$ENV_FILE" ]; then
-              RNC_EMISOR=$(grep -E '^(RncEmisor|EcfEmisor__Rnc)=' "$ENV_FILE" | head -n 1 | cut -d '=' -f2- || true)
+              RNC_EMISOR=$(grep -E '^(RncEmisor|EcfEmisor__Rnc)=' "$ENV_FILE" | head -n 1 | cut -d '=' -f2- | tr -d '\r\n' || true)
             fi
             if [ -z "${TRAEFIK_HOST}" ] && [ -f "$ENV_FILE" ]; then
-              TRAEFIK_HOST=$(grep -E '^TRAEFIK_HOST=' "$ENV_FILE" | head -n 1 | cut -d '=' -f2- || true)
+              TRAEFIK_HOST=$(grep -E '^TRAEFIK_HOST=' "$ENV_FILE" | head -n 1 | cut -d '=' -f2- | tr -d '\r\n' || true)
             fi
             if [ -z "${TRAEFIK_HOST}" ]; then
-              TRAEFIK_HOST=$(docker inspect "$CONTAINER_NAME" --format '{{index .Config.Labels "traefik.http.routers.ecf-dgii.rule"}}' 2>/dev/null | awk -F'\140' '{print $2}' || true)
+              TRAEFIK_HOST=$(docker inspect "$CONTAINER_NAME" --format '{{index .Config.Labels "traefik.http.routers.ecf-dgii.rule"}}' 2>/dev/null | awk -F'\140' '{print $2}' | tr -d '\r\n' || true)
             fi
 
-            JWT_SECRET="${JWT_SECRET:-${WORKER_SECRET_KEY}}"
+            if [ -n "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" ] && [ "${#STORAGE_ENCRYPTION_PREVIOUS_KEY}" -ge 32 ]; then
+              printf '%s' "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" > "$SECRET_VAULT/storage_encryption_previous_key"
+              chmod 600 "$SECRET_VAULT/storage_encryption_previous_key"
+            elif [ ! -s "$SECRET_VAULT/storage_encryption_previous_key" ]; then
+              LEGACY_CANDIDATE=""
+              if [ -f "$ENV_FILE" ]; then
+                LEGACY_CANDIDATE=$(grep -E '^(STORAGE_ENCRYPTION_KEY|JWT_SECRET|Jwt__SecretKey)=' "$ENV_FILE" | head -n 1 | cut -d '=' -f2- | tr -d '\r\n' || true)
+              fi
+              if [ -z "$LEGACY_CANDIDATE" ] && [ -f "/var/www/ecf-backend-api/.env" ]; then
+                LEGACY_CANDIDATE=$(grep -E '^(STORAGE_ENCRYPTION_KEY|Jwt__SecretKey)=' "/var/www/ecf-backend-api/.env" | head -n 1 | cut -d '=' -f2- | tr -d '\r\n' || true)
+              fi
+              if [ -n "$LEGACY_CANDIDATE" ] && [ "${#LEGACY_CANDIDATE}" -ge 32 ]; then
+                printf '%s' "$LEGACY_CANDIDATE" > "$SECRET_VAULT/storage_encryption_previous_key"
+                chmod 600 "$SECRET_VAULT/storage_encryption_previous_key"
+              fi
+            fi
+            if [ -s "$SECRET_VAULT/storage_encryption_previous_key" ]; then
+              STORAGE_ENCRYPTION_PREVIOUS_KEY=$(tr -d '\r\n' < "$SECRET_VAULT/storage_encryption_previous_key")
+            fi
+
+            if [ -n "${POSTGRES_PASSWORD}" ]; then
+              printf '%s' "${POSTGRES_PASSWORD}" > "$SECRET_VAULT/postgres_password"
+              chmod 600 "$SECRET_VAULT/postgres_password"
+            elif [ -s "$SECRET_VAULT/postgres_password" ]; then
+              POSTGRES_PASSWORD=$(tr -d '\r\n' < "$SECRET_VAULT/postgres_password")
+            else
+              for CANDIDATE_ENV in "$ENV_FILE" "/var/www/ecf-backend-api/.env"; do
+                if [ -z "${POSTGRES_PASSWORD}" ] && [ -f "$CANDIDATE_ENV" ]; then
+                  POSTGRES_PASSWORD=$(grep -E '^ConnectionStrings__DefaultConnection=' "$CANDIDATE_ENV" | head -n 1 | sed -n 's/.*Password=\([^;]*\).*/\1/p' | tr -d '\r\n' || true)
+                fi
+              done
+              if [ -n "${POSTGRES_PASSWORD}" ]; then
+                printf '%s' "${POSTGRES_PASSWORD}" > "$SECRET_VAULT/postgres_password"
+                chmod 600 "$SECRET_VAULT/postgres_password"
+              fi
+            fi
+
+            if [ -n "${REDIS_PASSWORD}" ] && [ "${#REDIS_PASSWORD}" -ge 24 ]; then
+              printf '%s' "${REDIS_PASSWORD}" > "$SECRET_VAULT/redis_password"
+              chmod 600 "$SECRET_VAULT/redis_password"
+            elif [ -s "$SECRET_VAULT/redis_password" ]; then
+              REDIS_PASSWORD=$(tr -d '\r\n' < "$SECRET_VAULT/redis_password")
+            fi
+            if [ -z "${REDIS_PASSWORD}" ] || [ "${#REDIS_PASSWORD}" -lt 24 ]; then
+              REDIS_PASSWORD=$(gen_random_hex 24)
+              printf '%s' "${REDIS_PASSWORD}" > "$SECRET_VAULT/redis_password"
+              chmod 600 "$SECRET_VAULT/redis_password"
+            fi
+
+            if [ -n "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" ]; then
+              if [ "${JWT_SECRET}" = "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" ]; then
+                JWT_SECRET=""
+              fi
+              if [ "${WORKER_SECRET_KEY}" = "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" ]; then
+                WORKER_SECRET_KEY=""
+              fi
+              if [ "${STORAGE_ENCRYPTION_KEY}" = "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" ]; then
+                STORAGE_ENCRYPTION_KEY=""
+              fi
+            fi
+            if [ -n "${JWT_SECRET}" ] && [ "${JWT_SECRET}" = "${WORKER_SECRET_KEY}" ]; then
+              JWT_SECRET=""
+            fi
+            if [ -n "${STORAGE_ENCRYPTION_KEY}" ]; then
+              if [ "${STORAGE_ENCRYPTION_KEY}" = "${JWT_SECRET}" ] || [ "${STORAGE_ENCRYPTION_KEY}" = "${WORKER_SECRET_KEY}" ]; then
+                STORAGE_ENCRYPTION_KEY=""
+              fi
+            fi
+
+            if [ -s "$SECRET_VAULT/worker_secret_key" ]; then
+              VAULT_WORKER=$(tr -d '\r\n' < "$SECRET_VAULT/worker_secret_key")
+              if [ "${#VAULT_WORKER}" -ge 32 ] && [ "$VAULT_WORKER" != "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" ]; then
+                WORKER_SECRET_KEY="$VAULT_WORKER"
+              fi
+            fi
+            if [ -z "${WORKER_SECRET_KEY}" ] || [ "${#WORKER_SECRET_KEY}" -lt 32 ]; then
+              WORKER_SECRET_KEY=$(gen_random_hex 32)
+            fi
+            printf '%s' "${WORKER_SECRET_KEY}" > "$SECRET_VAULT/worker_secret_key"
+            chmod 600 "$SECRET_VAULT/worker_secret_key"
+
+            if [ -s "$SECRET_VAULT/storage_encryption_key" ]; then
+              VAULT_STORAGE=$(tr -d '\r\n' < "$SECRET_VAULT/storage_encryption_key")
+              if [ "${#VAULT_STORAGE}" -ge 32 ] && [ "$VAULT_STORAGE" != "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" ] && [ "$VAULT_STORAGE" != "${WORKER_SECRET_KEY}" ]; then
+                STORAGE_ENCRYPTION_KEY="$VAULT_STORAGE"
+              fi
+            fi
+            if [ -z "${STORAGE_ENCRYPTION_KEY}" ] || [ "${#STORAGE_ENCRYPTION_KEY}" -lt 32 ] || [ "${STORAGE_ENCRYPTION_KEY}" = "${WORKER_SECRET_KEY}" ]; then
+              STORAGE_ENCRYPTION_KEY=$(gen_random_hex 32)
+            fi
+            printf '%s' "${STORAGE_ENCRYPTION_KEY}" > "$SECRET_VAULT/storage_encryption_key"
+            chmod 600 "$SECRET_VAULT/storage_encryption_key"
+
+            if [ -n "${JWT_SECRET}" ] && [ "${#JWT_SECRET}" -ge 32 ] && [ "${JWT_SECRET}" != "${WORKER_SECRET_KEY}" ] && [ "${JWT_SECRET}" != "${STORAGE_ENCRYPTION_KEY}" ]; then
+              printf '%s' "${JWT_SECRET}" > "$SECRET_VAULT/dgii_jwt_secret"
+              chmod 600 "$SECRET_VAULT/dgii_jwt_secret"
+            elif [ -s "$SECRET_VAULT/dgii_jwt_secret" ]; then
+              VAULT_DGII_JWT=$(tr -d '\r\n' < "$SECRET_VAULT/dgii_jwt_secret")
+              if [ "${#VAULT_DGII_JWT}" -ge 32 ] && [ "$VAULT_DGII_JWT" != "${WORKER_SECRET_KEY}" ] && [ "$VAULT_DGII_JWT" != "${STORAGE_ENCRYPTION_KEY}" ] && [ "$VAULT_DGII_JWT" != "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" ]; then
+                JWT_SECRET="$VAULT_DGII_JWT"
+              fi
+            fi
+            if [ -z "${JWT_SECRET}" ] || [ "${#JWT_SECRET}" -lt 32 ] || [ "${JWT_SECRET}" = "${WORKER_SECRET_KEY}" ] || [ "${JWT_SECRET}" = "${STORAGE_ENCRYPTION_KEY}" ]; then
+              JWT_SECRET=$(gen_random_hex 32)
+              printf '%s' "${JWT_SECRET}" > "$SECRET_VAULT/dgii_jwt_secret"
+              chmod 600 "$SECRET_VAULT/dgii_jwt_secret"
+            fi
+
+            if [ "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" = "${STORAGE_ENCRYPTION_KEY}" ]; then
+              STORAGE_ENCRYPTION_PREVIOUS_KEY=""
+            fi
 
             if [ -z "${RNC_EMISOR}" ]; then
               echo "ERROR: RNC_EMISOR is required in vars/secrets or existing .env."
@@ -187,12 +286,8 @@ jobs:
               echo "ERROR: TRAEFIK_HOST is required in vars/secrets, .env, or existing container label."
               exit 1
             fi
-            if [ -z "${WORKER_SECRET_KEY}" ]; then
-              echo "ERROR: WORKER_SECRET_KEY secret is required."
-              exit 1
-            fi
-            if [ -z "${JWT_SECRET}" ]; then
-              echo "ERROR: JWT_SECRET secret is required."
+            if [ "${WORKER_SECRET_KEY}" = "${JWT_SECRET}" ] || [ "${STORAGE_ENCRYPTION_KEY}" = "${JWT_SECRET}" ] || [ "${STORAGE_ENCRYPTION_KEY}" = "${WORKER_SECRET_KEY}" ]; then
+              echo "ERROR: WORKER_SECRET_KEY, JWT_SECRET, and STORAGE_ENCRYPTION_KEY must be three distinct secrets."
               exit 1
             fi
             if [ -z "${POSTGRES_PASSWORD}" ]; then
@@ -204,23 +299,83 @@ jobs:
               exit 1
             fi
 
-            echo "Verificando archivos desplegados..."
-            ls -la
+            if ! docker network inspect netbird >/dev/null 2>&1; then
+              docker network create netbird
+            fi
 
-            echo "Asegurando directorio de certificados..."
+            REDIS_IMAGE="redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe"
+            REDIS_GID=$(docker run --rm --entrypoint id "$REDIS_IMAGE" -g redis 2>/dev/null | tr -d '\r\n' || true)
+            if [ -z "$REDIS_GID" ]; then
+              REDIS_GID="1000"
+            fi
+
+            REDIS_CONF_TMP="$REDIS_CONF.tmp"
+            printf 'save 60 1\nloglevel notice\nrequirepass %s\n' "${REDIS_PASSWORD}" > "$REDIS_CONF_TMP"
+            chown "0:${REDIS_GID}" "$REDIS_CONF_TMP"
+            chmod 640 "$REDIS_CONF_TMP"
+
+            REDIS_CONF_CHANGED="true"
+            if [ -f "$REDIS_CONF" ] && cmp -s "$REDIS_CONF_TMP" "$REDIS_CONF"; then
+              CURRENT_REDIS_PERM=$(stat -c '%u:%g:%a' "$REDIS_CONF" 2>/dev/null || true)
+              if [ "$CURRENT_REDIS_PERM" = "0:${REDIS_GID}:640" ]; then
+                REDIS_CONF_CHANGED="false"
+              fi
+            fi
+            mv -f "$REDIS_CONF_TMP" "$REDIS_CONF"
+            chown "0:${REDIS_GID}" "$REDIS_CONF"
+            chmod 640 "$REDIS_CONF"
+
+            REDIS_PONG="false"
+            if docker ps -q -f "name=^/ecf-redis-db$" | grep -q .; then
+              if docker exec -e REDISCLI_AUTH="${REDIS_PASSWORD}" ecf-redis-db redis-cli ping 2>/dev/null | grep -q "PONG"; then
+                REDIS_PONG="true"
+              fi
+            fi
+
+            NEEDS_REDIS_RECREATE="false"
+            if [ "$REDIS_CONF_CHANGED" = "true" ] || [ "$REDIS_PONG" != "true" ]; then
+              NEEDS_REDIS_RECREATE="true"
+            elif ! docker ps -aq -f "name=^/ecf-redis-db$" | grep -q .; then
+              NEEDS_REDIS_RECREATE="true"
+            elif ! docker inspect ecf-redis-db --format '{{json .Mounts}}' | grep -q "$REDIS_CONF"; then
+              NEEDS_REDIS_RECREATE="true"
+            fi
+
+            if [ "$NEEDS_REDIS_RECREATE" = "true" ]; then
+              docker stop -t 5 ecf-redis-db 2>/dev/null || true
+              docker rm -f ecf-redis-db 2>/dev/null || true
+              docker run -d \
+                --name ecf-redis-db \
+                --network netbird \
+                --security-opt no-new-privileges \
+                --restart unless-stopped \
+                -v ecf_redis_data:/data \
+                -v "$REDIS_CONF:/usr/local/etc/redis/redis.conf:ro" \
+                "$REDIS_IMAGE" \
+                redis-server /usr/local/etc/redis/redis.conf
+
+              for r in 1 2 3 4 5 6 7 8 9 10; do
+                if docker exec -e REDISCLI_AUTH="${REDIS_PASSWORD}" ecf-redis-db redis-cli ping 2>/dev/null | grep -q "PONG"; then
+                  echo "Redis autenticado operativo (PONG)."
+                  break
+                fi
+                if [ "$r" -eq 10 ]; then
+                  echo "ERROR: ecf-redis-db no respondió PONG tras iniciar."
+                  docker logs ecf-redis-db --tail 25
+                  exit 1
+                fi
+                sleep 1
+              done
+            fi
+
             mkdir -p "$DEPLOY_PATH/certificates"
 
-            echo "Construyendo cadenas de conexión desde GitHub Secrets..."
             DB_NAME="${POSTGRES_DB:-ecf_db}"
             DB_USER="${POSTGRES_USER:-ecf_user}"
             DB_PASS="${POSTGRES_PASSWORD}"
             DEFAULT_DB_CONN="Host=ecf-postgres-db;Port=5432;Database=${DB_NAME};Username=${DB_USER};Password=${DB_PASS}"
-
-            if [ -n "$REDIS_PASSWORD" ]; then
-              DEFAULT_REDIS_CONN="ecf-redis-db:6379,password=${REDIS_PASSWORD},abortConnect=false"
-            else
-              DEFAULT_REDIS_CONN="ecf-redis-db:6379,abortConnect=false"
-            fi
+            DEFAULT_REDIS_CONN="ecf-redis-db:6379,password=${REDIS_PASSWORD},abortConnect=false"
+            ALLOWED_HOSTS_VAL="localhost;127.0.0.1;ecf_dgii_api;${TRAEFIK_HOST}"
 
             AMBIENTE_RAW="${AMBIENTE:-Produccion}"
             AMBIENTE_LOWER=$(echo "$AMBIENTE_RAW" | tr '[:upper:]' '[:lower:]')
@@ -232,44 +387,45 @@ jobs:
               NORM_ENV="Test"
             fi
 
-            echo "Generando archivo .env de producción de forma segura..."
-            cat > "$ENV_FILE" <<EOF
-            ASPNETCORE_ENVIRONMENT=${ASPNETCORE_ENVIRONMENT}
-            DOTNET_ENVIRONMENT=${DOTNET_ENVIRONMENT}
-            ASPNETCORE_URLS=${ASPNETCORE_URLS}
-            ConnectionStrings__Redis=${DEFAULT_REDIS_CONN}
-            ConnectionStrings__DefaultConnection=${DEFAULT_DB_CONN}
-            RncEmisor=${RNC_EMISOR}
-            Ambiente=${AMBIENTE}
-            EcfClientOptions__Environment=${NORM_ENV}
-            WorkerSecretKey=${WORKER_SECRET_KEY}
-            WORKER_SECRET_KEY=${WORKER_SECRET_KEY}
-            JwtSettings__Secret=${JWT_SECRET}
-            JWT_SECRET=${JWT_SECRET}
-            Jwt__SecretKey=${JWT_SECRET}
-            STORAGE_ENCRYPTION_KEY=${JWT_SECRET}
-            EcfClientOptions__RncEmisor=${RNC_EMISOR}
-            EcfEmisor__Rnc=${RNC_EMISOR}
-            TRAEFIK_HOST=${TRAEFIK_HOST}
-            EcfClientOptions__CertificatePath=/app/certificates/default.pfx
-            EcfClientOptions__CertificatePassword=${CERT_PASSWORD}
-            EOF
-
+            umask 077
+            {
+              printf 'ASPNETCORE_ENVIRONMENT=%s\n' "${ASPNETCORE_ENVIRONMENT}"
+              printf 'DOTNET_ENVIRONMENT=%s\n' "${DOTNET_ENVIRONMENT}"
+              printf 'ASPNETCORE_URLS=%s\n' "${ASPNETCORE_URLS}"
+              printf 'AllowedHosts=%s\n' "${ALLOWED_HOSTS_VAL}"
+              printf 'ConnectionStrings__Redis=%s\n' "${DEFAULT_REDIS_CONN}"
+              printf 'ConnectionStrings__DefaultConnection=%s\n' "${DEFAULT_DB_CONN}"
+              printf 'RncEmisor=%s\n' "${RNC_EMISOR}"
+              printf 'Ambiente=%s\n' "${AMBIENTE_RAW}"
+              printf 'EcfClientOptions__Environment=%s\n' "${NORM_ENV}"
+              printf 'WorkerSecretKey=%s\n' "${WORKER_SECRET_KEY}"
+              printf 'WORKER_SECRET_KEY=%s\n' "${WORKER_SECRET_KEY}"
+              if [ -n "${WORKER_ALLOWED_RNCS}" ]; then
+                printf 'WORKER_ALLOWED_RNCS=%s\n' "${WORKER_ALLOWED_RNCS}"
+              fi
+              printf 'JwtSettings__Secret=%s\n' "${JWT_SECRET}"
+              printf 'JWT_SECRET=%s\n' "${JWT_SECRET}"
+              printf 'Jwt__SecretKey=%s\n' "${JWT_SECRET}"
+              printf 'STORAGE_ENCRYPTION_KEY=%s\n' "${STORAGE_ENCRYPTION_KEY}"
+              if [ -n "${STORAGE_ENCRYPTION_PREVIOUS_KEY}" ]; then
+                printf 'STORAGE_ENCRYPTION_PREVIOUS_KEY=%s\n' "${STORAGE_ENCRYPTION_PREVIOUS_KEY}"
+              fi
+              printf 'EcfClientOptions__RncEmisor=%s\n' "${RNC_EMISOR}"
+              printf 'EcfEmisor__Rnc=%s\n' "${RNC_EMISOR}"
+              printf 'TRAEFIK_HOST=%s\n' "${TRAEFIK_HOST}"
+              printf 'EcfClientOptions__CertificatePath=/app/certificates/default.pfx\n'
+              printf 'EcfClientOptions__CertificatePassword=%s\n' "${CERT_PASSWORD}"
+            } > "$ENV_FILE"
             chmod 600 "$ENV_FILE"
 
-            echo "Deteniendo contenedor previo si existe..."
+            docker build --no-cache -t "$IMAGE_NAME" .
+
             EXISTING_CONTAINER=$(docker ps -aq -f "name=^/${CONTAINER_NAME}$")
             if [ -n "$EXISTING_CONTAINER" ]; then
               docker stop "$CONTAINER_NAME" || true
               docker rm "$CONTAINER_NAME" || true
-            else
-              echo "No existe contenedor previo."
             fi
 
-            echo "Construyendo imagen Docker..."
-            docker build --no-cache -t "$IMAGE_NAME" .
-
-            echo "Iniciando nuevo contenedor Docker integrado con Traefik..."
             docker run -d \
               --name "$CONTAINER_NAME" \
               --network netbird \
@@ -287,7 +443,6 @@ jobs:
               --restart unless-stopped \
               "$IMAGE_NAME"
 
-            echo "Verificando salud del contenedor..."
             for i in $(seq 1 15); do
               if docker exec "$CONTAINER_NAME" wget --spider -q http://127.0.0.1:8080/health || docker exec "$CONTAINER_NAME" wget --spider -q http://localhost:8080/health; then
                 echo "✅ Contenedor saludable."

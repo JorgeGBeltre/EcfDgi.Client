@@ -35,9 +35,10 @@ namespace EcfDgii.Client.Api.Controllers
                 return BadRequest(new { error = "Header 'Idempotency-Key' is required for POST /api/ecf/send." });
             }
 
-            var tenantId = !string.IsNullOrWhiteSpace(command.TenantId)
-                ? command.TenantId
-                : (Request.Headers.TryGetValue("X-Tenant-Id", out var hTenant) ? hTenant.ToString() : null);
+            if (!TryResolveCallerTenant(command.TenantId, out var tenantId))
+            {
+                return Forbid();
+            }
             var env = !string.IsNullOrWhiteSpace(command.Ambiente)
                 ? command.Ambiente
                 : (Request.Headers.TryGetValue("X-Environment", out var hEnv) ? hEnv.ToString() : null);
@@ -61,10 +62,11 @@ namespace EcfDgii.Client.Api.Controllers
                 return BadRequest(new { error = "El cuerpo de la solicitud no puede estar vacío o malformado." });
             }
 
-            if (string.IsNullOrWhiteSpace(command.TenantId) && Request.Headers.TryGetValue("X-Tenant-Id", out var hTenant))
+            if (!TryResolveCallerTenant(command.TenantId, out var resolvedTenant))
             {
-                command.TenantId = hTenant.ToString();
+                return Forbid();
             }
+            command.TenantId = resolvedTenant;
             if (string.IsNullOrWhiteSpace(command.Ambiente) && Request.Headers.TryGetValue("X-Environment", out var hEnv))
             {
                 command.Ambiente = hEnv.ToString();
@@ -78,6 +80,39 @@ namespace EcfDgii.Client.Api.Controllers
             }
 
             return Ok(result.Value);
+        }
+
+        private bool TryResolveCallerTenant(string? commandTenantId, out string? resolvedTenant)
+        {
+            var isAuthenticated = User?.Identity?.IsAuthenticated == true;
+            var clientType = User?.FindFirst("client_type")?.Value;
+            var tenantClaim = User?.FindFirst("tenant_id")?.Value;
+            var headerTenant = Request?.Headers != null && Request.Headers.TryGetValue("X-Tenant-Id", out var h) && !string.IsNullOrWhiteSpace(h)
+                ? h.ToString().Trim()
+                : null;
+
+            if (isAuthenticated && !string.Equals(clientType, "worker", StringComparison.OrdinalIgnoreCase))
+            {
+                var expected = (!string.IsNullOrWhiteSpace(tenantClaim) && !string.Equals(tenantClaim.Trim(), "default-tenant", StringComparison.OrdinalIgnoreCase))
+                    ? tenantClaim.Trim()
+                    : "default-tenant";
+
+                if (headerTenant != null && !string.Equals(headerTenant, expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    resolvedTenant = null;
+                    return false;
+                }
+                if (!string.IsNullOrWhiteSpace(commandTenantId) && !string.Equals(commandTenantId.Trim(), expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    resolvedTenant = null;
+                    return false;
+                }
+                resolvedTenant = expected;
+                return true;
+            }
+
+            resolvedTenant = !string.IsNullOrWhiteSpace(commandTenantId) ? commandTenantId.Trim() : headerTenant;
+            return true;
         }
 
         [HttpGet("status")]

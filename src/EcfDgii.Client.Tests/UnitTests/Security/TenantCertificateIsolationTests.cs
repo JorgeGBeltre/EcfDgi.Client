@@ -151,7 +151,7 @@ namespace EcfDgii.Client.UnitTests.Security
         }
 
         [Fact]
-        public void ValidateCertificateSn_NaturalPersonTaxProceduresWithoutCorporateRnc_ReturnsTrueForCompanyRnc()
+        public void ValidateCertificateSn_NaturalPersonTaxProceduresWithoutCorporateRnc_RequiresExplicitTenantBinding()
         {
             using var rsa = RSA.Create(2048);
             var req = new CertificateRequest(
@@ -161,12 +161,17 @@ namespace EcfDgii.Client.UnitTests.Security
                 RSASignaturePadding.Pkcs1);
 
             var cert = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(1));
-            var signer = new EcfXmlSigner(cert);
+            var unboundSigner = new EcfXmlSigner(cert);
 
-            Assert.True(signer.ValidateCertificateSn("101000001"));
-            Assert.True(signer.ValidateCertificateSn("130000002"));
-            Assert.True(signer.ValidateCertificateSn("00100000011"));
-            Assert.False(signer.ValidateCertificateSn(""));
+            Assert.False(unboundSigner.ValidateCertificateSn("101000001"));
+            Assert.False(unboundSigner.ValidateCertificateSn("130000002"));
+            Assert.True(unboundSigner.ValidateCertificateSn("00100000011"));
+            Assert.False(unboundSigner.ValidateCertificateSn(""));
+
+            var boundSigner = new EcfXmlSigner(cert, boundTenantRnc: "130000002");
+            Assert.True(boundSigner.ValidateCertificateSn("130000002"));
+            Assert.False(boundSigner.ValidateCertificateSn("101000001"));
+            Assert.True(boundSigner.ValidateCertificateSn("00100000011"));
         }
     }
 }

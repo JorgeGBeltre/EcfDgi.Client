@@ -13,12 +13,18 @@ namespace EcfDgii.Client.Infrastructure.Security
     public class EcfXmlSigner : IEcfXmlSigner, IDisposable
     {
         private readonly X509Certificate2 _certificate;
+        private readonly string? _boundTenantRnc;
         private bool _disposed;
 
         public bool UsesFallbackCertificate { get; }
+        public string? Thumbprint => UsesFallbackCertificate ? null : _certificate.Thumbprint;
 
-        public EcfXmlSigner(string pfxPath, string pfxPassword)
+        public EcfXmlSigner(string pfxPath, string pfxPassword, string? boundTenantRnc = null)
         {
+            _boundTenantRnc = string.IsNullOrWhiteSpace(boundTenantRnc)
+                ? null
+                : System.Text.RegularExpressions.Regex.Replace(boundTenantRnc, @"[^\d]", "");
+
             if (string.IsNullOrWhiteSpace(pfxPath) || !File.Exists(pfxPath))
             {
                 using var rsa = RSA.Create(2048);
@@ -28,14 +34,17 @@ namespace EcfDgii.Client.Infrastructure.Security
             }
             else
             {
-                _certificate = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, pfxPassword, X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
+                _certificate = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, pfxPassword, X509KeyStorageFlags.EphemeralKeySet);
                 UsesFallbackCertificate = false;
             }
         }
 
-        public EcfXmlSigner(X509Certificate2 certificate)
+        public EcfXmlSigner(X509Certificate2 certificate, string? boundTenantRnc = null)
         {
             _certificate = certificate ?? throw new ArgumentNullException(nameof(certificate));
+            _boundTenantRnc = string.IsNullOrWhiteSpace(boundTenantRnc)
+                ? null
+                : System.Text.RegularExpressions.Regex.Replace(boundTenantRnc, @"[^\d]", "");
             UsesFallbackCertificate = false;
         }
 
@@ -105,7 +114,7 @@ namespace EcfDgii.Client.Infrastructure.Security
 
             var subject = _certificate.Subject ?? string.Empty;
 
-            var matches = System.Text.RegularExpressions.Regex.Matches(subject, @"(?<=(IDCDO|VATDO|RNC|CEDULA)?[-:\s]?)(\d{9,11})");
+            var matches = System.Text.RegularExpressions.Regex.Matches(subject, @"(?<!\d)(\d{9,11})(?!\d)");
             foreach (System.Text.RegularExpressions.Match match in matches)
             {
                 if (match.Success && match.Value == cleanTarget)
@@ -121,7 +130,7 @@ namespace EcfDgii.Client.Infrastructure.Security
                     if (ext.Oid?.Value == "2.5.29.17")
                     {
                         var sanText = ext.Format(false);
-                        var sanMatches = System.Text.RegularExpressions.Regex.Matches(sanText, @"\d{9,11}");
+                        var sanMatches = System.Text.RegularExpressions.Regex.Matches(sanText, @"(?<!\d)\d{9,11}(?!\d)");
                         foreach (System.Text.RegularExpressions.Match sm in sanMatches)
                         {
                             if (sm.Success && sm.Value == cleanTarget)
@@ -145,7 +154,7 @@ namespace EcfDgii.Client.Infrastructure.Security
 
             if ((isTaxProcedures || isNaturalPerson) && isDominican)
             {
-                var corporateMatches = System.Text.RegularExpressions.Regex.Matches(subject, @"(?<=(VATDO|RNC)[-:\s]?)(\d{9})\b");
+                var corporateMatches = System.Text.RegularExpressions.Regex.Matches(subject, @"(?<=(VATDO|RNC)[-:\s]?)(\d{9})(?!\d)");
                 var hasExplicitOtherCorporateRnc = false;
                 foreach (System.Text.RegularExpressions.Match cm in corporateMatches)
                 {
@@ -157,7 +166,10 @@ namespace EcfDgii.Client.Infrastructure.Security
                     }
                 }
 
-                if (!hasExplicitOtherCorporateRnc && System.Text.RegularExpressions.Regex.IsMatch(subject, @"(IDCDO|SERIALNUMBER|CEDULA)[-:\s=]?\d{11}"))
+                if (!hasExplicitOtherCorporateRnc &&
+                    !string.IsNullOrEmpty(_boundTenantRnc) &&
+                    _boundTenantRnc == cleanTarget &&
+                    System.Text.RegularExpressions.Regex.IsMatch(subject, @"(IDCDO|SERIALNUMBER|CEDULA)[-:\s=]?\d{11}"))
                 {
                     return true;
                 }

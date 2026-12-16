@@ -70,17 +70,21 @@ namespace EcfDgii.Client.Infrastructure.Persistence.Configurations
                 .IsUnique()
                 .HasDatabaseName("uq_users_email");
 
-            builder.HasData(new User
+            var bootstrapAdminHash = Environment.GetEnvironmentVariable("INITIAL_ADMIN_PASSWORD_HASH");
+            if (!string.IsNullOrWhiteSpace(bootstrapAdminHash))
             {
-                Id = Guid.Parse("9f3c7e09-e85d-452f-9877-c93d90fcb32d"),
-                Username = "admin",
-                Email = "admin@ecfdgii.client.com",
-                PasswordHash = Environment.GetEnvironmentVariable("INITIAL_ADMIN_PASSWORD_HASH") ?? "$2a$11$TrZocoksYo3ZzpTKy5XdZuw6LBumk7obuD5Viyzo/dTsdAA3ikkDW",
-                Role = "Admin",
-                CreatedAt = new DateTime(2026, 6, 26, 0, 0, 0, DateTimeKind.Utc),
-                CreatedBy = "System",
-                IsDeleted = false
-            });
+                builder.HasData(new User
+                {
+                    Id = Guid.Parse("9f3c7e09-e85d-452f-9877-c93d90fcb32d"),
+                    Username = "admin",
+                    Email = "admin@ecfdgii.client.com",
+                    PasswordHash = bootstrapAdminHash.Trim(),
+                    Role = "Admin",
+                    CreatedAt = new DateTime(2026, 6, 26, 0, 0, 0, DateTimeKind.Utc),
+                    CreatedBy = "System",
+                    IsDeleted = false
+                });
+            }
         }
     }
 }

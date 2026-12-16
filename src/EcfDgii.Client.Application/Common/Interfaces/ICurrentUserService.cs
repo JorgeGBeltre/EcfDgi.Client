@@ -4,5 +4,6 @@ namespace EcfDgii.Client.Application.Common.Interfaces
     {
         string? UserId { get; }
         string? Username { get; }
+        string TenantId => "default-tenant";
     }
 }

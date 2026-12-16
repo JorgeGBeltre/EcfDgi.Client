@@ -7,9 +7,15 @@ namespace EcfDgii.Client.Infrastructure.Security
     {
         public static string BuildCanonicalString(string method, string pathAndQuery, string timestamp, string nonce, string body)
         {
+            var bodyBytes = string.IsNullOrEmpty(body) ? System.Array.Empty<byte>() : Encoding.UTF8.GetBytes(body);
+            return BuildCanonicalString(method, pathAndQuery, timestamp, nonce, (System.ReadOnlySpan<byte>)bodyBytes);
+        }
+
+        public static string BuildCanonicalString(string method, string pathAndQuery, string timestamp, string nonce, System.ReadOnlySpan<byte> rawBodyBytes)
+        {
             var formattedMethod = (method ?? string.Empty).ToUpperInvariant();
             var formattedPath = string.IsNullOrWhiteSpace(pathAndQuery) ? "/" : pathAndQuery;
-            var bodyHash = ComputeSha256Hex(body ?? string.Empty);
+            var bodyHash = ComputeSha256Hex(rawBodyBytes);
 
             var sb = new StringBuilder();
             sb.Append(formattedMethod).Append('\n');
@@ -30,14 +36,14 @@ namespace EcfDgii.Client.Infrastructure.Security
 
         public static string ComputeSha256Hex(string input)
         {
-            using var sha256 = SHA256.Create();
-            var bytes = sha256.ComputeHash(Encoding.UTF8.GetBytes(input));
-            var builder = new StringBuilder(bytes.Length * 2);
-            foreach (var b in bytes)
-            {
-                builder.Append(b.ToString("x2"));
-            }
-            return builder.ToString();
+            var rawBytes = string.IsNullOrEmpty(input) ? System.Array.Empty<byte>() : Encoding.UTF8.GetBytes(input);
+            return ComputeSha256Hex((System.ReadOnlySpan<byte>)rawBytes);
+        }
+
+        public static string ComputeSha256Hex(System.ReadOnlySpan<byte> rawBytes)
+        {
+            var hash = SHA256.HashData(rawBytes);
+            return System.Convert.ToHexStringLower(hash);
         }
     }
 }
